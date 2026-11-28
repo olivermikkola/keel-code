@@ -463,7 +463,7 @@ impl OpenAiCompat {
         messages: &[Message],
         tools: &[ToolSpec],
         stream: bool,
-    ) -> Result<ureq::Response> {
+    ) -> Result<ureq::http::Response<ureq::Body>> {
         let mut body =
             json!({"model": self.model, "messages": messages_to_wire(messages), "stream": stream});
         if let Some(t) = self.enable_thinking {
@@ -476,43 +476,50 @@ impl OpenAiCompat {
                 .collect();
         }
         // Generous read timeout: local 27B models generate at ~5 tok/s, but a dead server must still fail.
-        let agent = ureq::AgentBuilder::new()
-            .timeout_connect(std::time::Duration::from_secs(10))
-            .timeout_read(std::time::Duration::from_secs(600))
-            .build();
-        let mut req = agent.post(&format!(
+        // `http_status_as_error(false)` keeps a 4xx/5xx body readable so we can surface the
+        // server's own explanation below; ureq 3's `Error::StatusCode` carries only the code.
+        let agent: ureq::Agent = ureq::Agent::config_builder()
+            .timeout_connect(Some(std::time::Duration::from_secs(10)))
+            .timeout_per_read(Some(std::time::Duration::from_secs(600)))
+            .http_status_as_error(false)
+            .build()
+            .into();
+        let mut req = agent.post(format!(
             "{}/chat/completions",
             self.base_url.trim_end_matches('/')
         ));
         if let Some(k) = &self.api_key {
-            req = req.set("Authorization", &format!("Bearer {k}"));
+            req = req.header("Authorization", format!("Bearer {k}"));
         }
-        match req.send_json(body) {
+        let mut resp = req.send_json(body).context("provider request failed")?;
+        let status = resp.status();
+        if !status.is_success() {
             // Keep the server's own explanation (e.g. "request exceeds the
             // available context size"); a bare status code is undiagnosable.
-            Err(ureq::Error::Status(code, resp)) => {
-                let url = resp.get_url().to_string();
-                let detail: String = resp
-                    .into_string()
-                    .unwrap_or_default()
-                    .chars()
-                    .take(600)
-                    .collect();
-                Err(anyhow::anyhow!(
-                    "{url}: status code {code}: {}",
-                    detail.trim()
-                ))
-                .context("provider request failed")
-            }
-            other => other.context("provider request failed"),
+            let url = ureq::ResponseExt::get_uri(&resp).to_string();
+            let detail: String = resp
+                .body_mut()
+                .read_to_string()
+                .unwrap_or_default()
+                .chars()
+                .take(600)
+                .collect();
+            return Err(anyhow::anyhow!(
+                "{url}: status code {}: {}",
+                status.as_u16(),
+                detail.trim()
+            ))
+            .context("provider request failed");
         }
+        Ok(resp)
     }
 }
 
 impl Llm for OpenAiCompat {
     fn complete(&self, messages: &[Message], tools: &[ToolSpec]) -> Result<Message> {
-        let resp: Value = self.request(messages, tools, false)?.into_json()?;
-        parse_reply(&resp)
+        let mut resp = self.request(messages, tools, false)?;
+        let body: Value = resp.body_mut().read_json()?;
+        parse_reply(&body)
     }
 
     fn complete_streaming(
@@ -531,7 +538,7 @@ impl Llm for OpenAiCompat {
         }
         const MAX_SSE_LINE_BYTES: usize = 16 * 1024 * 1024; // 16MB maximum SSE line
         let mut early_abort: Option<String> = None;
-        let mut reader = BufReader::new(resp.into_reader());
+        let mut reader = BufReader::new(resp.into_body().into_reader());
         loop {
             let mut line = String::new();
             use std::io::Read;
