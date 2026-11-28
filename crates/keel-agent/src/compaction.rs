@@ -211,11 +211,13 @@ pub fn probe_context_window(base_url: &str, model: &str) -> Option<usize> {
     if !matches!(host, "localhost" | "127.0.0.1") {
         return None;
     }
-    let agent = ureq::AgentBuilder::new()
-        .timeout(std::time::Duration::from_secs(2))
-        .build();
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .timeout_global(Some(std::time::Duration::from_secs(2)))
+        .build()
+        .into();
     let get = |url: String| -> Option<serde_json::Value> {
-        agent.get(&url).call().ok()?.into_json().ok()
+        let mut resp = agent.get(&url).call().ok()?;
+        resp.body_mut().read_json().ok()
     };
     let listed = get(format!("{base}/models")).and_then(|v| {
         v["data"]
