@@ -1822,6 +1822,7 @@ fn main() -> anyhow::Result<()> {
         .or_else(|| env_non_empty("KEEL_API_KEY"))
         .or_else(|| env_non_empty("DEEPSEEK_API_KEY"))
         .or(cfg.api_key);
+    let (local_model_cfg, llama_server_cfg) = (cfg.local_model, cfg.llama_server);
 
     let runs: usize = take_opt(&mut args, "--runs")
         .and_then(|r| r.parse().ok())
@@ -1922,6 +1923,41 @@ fn main() -> anyhow::Result<()> {
                 None,
             );
             log_opt = Some(format!("{dir}/session-{ts}.jsonl"));
+        }
+    }
+
+    // Nothing chosen and nothing running: start a local model for this session
+    // (bench and daemon modes manage their own models).
+    let mut model_opt = model_opt;
+    let mut base_url_opt = base_url_opt;
+    let mut _local_server = None;
+    let nothing_chosen = model_opt.is_none()
+        && base_url_opt.is_none()
+        && api_key_opt.as_deref().is_none_or(|k| k.trim().is_empty());
+    if nothing_chosen
+        && !dump_config
+        && !bench_mode
+        && !daemon_mode
+        && probe_local_server(None).is_none()
+    {
+        let model = local_model_cfg
+            .map(std::path::PathBuf::from)
+            .or_else(pick_local_model);
+        let server = llama_server_cfg
+            .map(std::path::PathBuf::from)
+            .or_else(find_llama_server);
+        if let (Some(model), Some(server)) = (model, server) {
+            let started = LocalModelServer::start(&server, &model).inspect_err(|error| {
+                if json_mode {
+                    println!(
+                        "{}",
+                        json!({"type":"done","status":"error","error":format!("{error:#}")})
+                    );
+                }
+            })?;
+            model_opt = Some(started.model_id.clone());
+            base_url_opt = Some(started.base_url.clone());
+            _local_server = Some(started);
         }
     }
 
@@ -2848,6 +2884,10 @@ struct CliConfig {
     base_url: Option<String>,
     model: Option<String>,
     api_key: Option<String>,
+    /// `.gguf` Keel starts itself when no model server is running.
+    local_model: Option<String>,
+    /// llama-server binary for `local_model` (default: Keel Desktop's, then PATH).
+    llama_server: Option<String>,
 }
 
 fn load_cli_config_from(path: &std::path::Path) -> anyhow::Result<CliConfig> {
@@ -2876,6 +2916,8 @@ fn load_cli_config_from(path: &std::path::Path) -> anyhow::Result<CliConfig> {
         base_url: non_empty("base_url"),
         model: non_empty("model"),
         api_key: non_empty("api_key"),
+        local_model: non_empty("local_model"),
+        llama_server: non_empty("llama_server"),
     })
 }
 
@@ -2965,6 +3007,194 @@ fn find_sample_local_model_hint() -> Option<String> {
         }
     }
     None
+}
+
+/// Folders where local `.gguf` models live: Keel Desktop's, then `~/models`.
+fn local_model_dirs() -> Vec<std::path::PathBuf> {
+    let Some(home) = std::env::var_os("HOME").map(std::path::PathBuf::from) else {
+        return Vec::new();
+    };
+    vec![
+        home.join(".local/share/keel-desktop/models"),
+        home.join("models"),
+        home.join("Models"),
+    ]
+}
+
+/// Chooses a chat model when none is configured: the largest `.gguf` that
+/// uses at most a quarter of the memory, so the rest of the machine stays
+/// usable. Vision projectors and LoRA adapters are not chat models.
+fn pick_local_model() -> Option<std::path::PathBuf> {
+    let memory = std::fs::read_to_string("/proc/meminfo")
+        .ok()
+        .and_then(|info| {
+            let kb = info.lines().next()?.split_whitespace().nth(1)?;
+            kb.parse::<u64>().ok()
+        })
+        .map_or(16 << 30, |kb| kb * 1024);
+    let mut models: Vec<(u64, std::path::PathBuf)> = local_model_dirs()
+        .iter()
+        .filter_map(|dir| std::fs::read_dir(dir).ok())
+        .flat_map(|entries| entries.flatten())
+        .map(|entry| entry.path())
+        .filter(|path| {
+            let name = path
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .to_lowercase();
+            name.ends_with(".gguf") && !name.contains("mmproj") && !name.contains("lora")
+        })
+        .filter_map(|path| Some((std::fs::metadata(&path).ok()?.len(), path)))
+        .filter(|(size, _)| *size <= memory / 4)
+        .collect();
+    models.sort();
+    models.pop().map(|(_, path)| path)
+}
+
+/// Keel Desktop's newest llama-server (it reads every model Desktop
+/// downloads), preferring the graphics build, else `llama-server` on PATH.
+fn find_llama_server() -> Option<std::path::PathBuf> {
+    let home = std::env::var_os("HOME").map(std::path::PathBuf::from)?;
+    let runtime = home.join(".local/share/keel-desktop/runtime");
+    let mut builds: Vec<(bool, std::time::SystemTime, std::path::PathBuf)> =
+        std::fs::read_dir(&runtime)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .flat_map(|build| {
+                std::fs::read_dir(build.path())
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+            })
+            .map(|dir| dir.path().join("llama-server"))
+            .filter(|bin| bin.is_file())
+            .filter_map(|bin| {
+                let gpu = bin.to_string_lossy().contains("vulkan");
+                Some((gpu, std::fs::metadata(&bin).ok()?.modified().ok()?, bin))
+            })
+            .collect();
+    builds.sort();
+    if let Some((_, _, bin)) = builds.pop() {
+        return Some(bin);
+    }
+    std::env::var_os("PATH")?
+        .to_string_lossy()
+        .split(':')
+        .map(|dir| std::path::Path::new(dir).join("llama-server"))
+        .find(|bin| bin.is_file())
+}
+
+/// A llama-server Keel started for this session. It is stopped when Keel
+/// exits, also when Keel is killed (Linux parent-death signal).
+struct LocalModelServer {
+    child: std::process::Child,
+    model_id: String,
+    base_url: String,
+}
+
+impl LocalModelServer {
+    fn start(server: &std::path::Path, model: &std::path::Path) -> anyhow::Result<Self> {
+        use std::time::{Duration, Instant};
+        anyhow::ensure!(model.is_file(), "local model {} not found", model.display());
+        let model_id = model.file_stem().map_or_else(
+            || "local-model".into(),
+            |s| s.to_string_lossy().into_owned(),
+        );
+        let port = std::net::TcpListener::bind("127.0.0.1:0")?
+            .local_addr()?
+            .port();
+        let log_path = std::env::temp_dir().join(format!("keel-llama-server-{port}.log"));
+        let log = std::fs::File::create(&log_path)?;
+        eprintln!("keel: starting local model {model_id} …");
+        let mut command = std::process::Command::new(server);
+        command
+            .arg("-m")
+            .arg(model)
+            .args(["--host", "127.0.0.1", "--port", &port.to_string()])
+            .args([
+                "-c",
+                "32768",
+                "-ctk",
+                "q8_0",
+                "-ctv",
+                "q8_0",
+                "--parallel",
+                "1",
+            ])
+            .args(["--alias", &model_id, "--jinja"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(log);
+        // Keel Desktop's builds ship their libraries next to the binary.
+        if let Some(dir) = server.parent() {
+            command.env("LD_LIBRARY_PATH", dir);
+        }
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::process::CommandExt;
+            // SAFETY: prctl is async-signal-safe and touches no Rust state.
+            unsafe {
+                command.pre_exec(|| {
+                    libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
+                    Ok(())
+                });
+            }
+        }
+        let child = command
+            .spawn()
+            .with_context(|| format!("could not start {}", server.display()))?;
+        let mut started = Self {
+            child,
+            model_id,
+            base_url: format!("http://127.0.0.1:{port}/v1"),
+        };
+        let begun = Instant::now();
+        let addr = format!("127.0.0.1:{port}");
+        while begun.elapsed() < Duration::from_secs(300) {
+            if let Some(status) = started.child.try_wait()? {
+                let log = std::fs::read_to_string(&log_path).unwrap_or_default();
+                let tail: Vec<&str> = log.lines().rev().take(8).collect();
+                anyhow::bail!(
+                    "the local model server stopped ({status}) while loading {}:\n{}",
+                    model.display(),
+                    tail.into_iter().rev().collect::<Vec<_>>().join("\n")
+                );
+            }
+            if probe_openai_models(&addr).is_some() && http_ok(&addr, "/health") {
+                eprintln!("keel: local model ready in {:.0?}", begun.elapsed());
+                let _ = std::fs::remove_file(&log_path);
+                return Ok(started);
+            }
+            std::thread::sleep(Duration::from_millis(250));
+        }
+        anyhow::bail!("the local model server did not get ready within 5 minutes")
+    }
+}
+
+impl Drop for LocalModelServer {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// True when `GET path` on a local address answers 200.
+fn http_ok(addr: &str, path: &str) -> bool {
+    use std::io::{Read, Write};
+    let Ok(sock) = addr.parse() else { return false };
+    let timeout = std::time::Duration::from_millis(300);
+    let Ok(mut stream) = std::net::TcpStream::connect_timeout(&sock, timeout) else {
+        return false;
+    };
+    let _ = stream.set_read_timeout(Some(timeout));
+    let request = format!("GET {path} HTTP/1.0\r\nHost: {addr}\r\n\r\n");
+    let mut head = [0u8; 16];
+    stream.write_all(request.as_bytes()).is_ok()
+        && stream
+            .read(&mut head)
+            .is_ok_and(|n| head[..n].windows(5).any(|w| w == b" 200 "))
 }
 
 fn infer_base_url_for_model(model: &str) -> String {
@@ -3062,6 +3292,7 @@ mod tests {
                 base_url: Some("http://127.0.0.1:8080/v1".into()),
                 model: Some("bonsai-9b".into()),
                 api_key: None,
+                ..CliConfig::default()
             }
         );
         let _ = std::fs::remove_dir_all(&dir);
