@@ -2067,6 +2067,247 @@ fn truncate(value: &str, max: usize) -> String {
     truncated
 }
 
+/// Remembered picks, newest first: `~/.keel/recent-workspaces`.
+fn recent_workspaces_file(home: &Path) -> PathBuf {
+    home.join(".keel").join("recent-workspaces")
+}
+
+/// When a folder was last worked in: the newer of the folder itself and its
+/// git index (which changes on checkout, add and commit).
+fn last_used(path: &Path) -> SystemTime {
+    [path.to_path_buf(), path.join(".git").join("index")]
+        .iter()
+        .filter_map(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok())
+        .max()
+        .unwrap_or(UNIX_EPOCH)
+}
+
+/// Folders to offer: recent picks first, then everything in the usual
+/// project parents (newest first), then git repositories directly in home.
+fn project_folders(home: &Path) -> Vec<PathBuf> {
+    let mut found: Vec<PathBuf> = std::fs::read_to_string(recent_workspaces_file(home))
+        .unwrap_or_default()
+        .lines()
+        .map(PathBuf::from)
+        .filter(|path| path.is_dir())
+        .collect();
+    let parents = ["Projects", "projects", "code", "src", "dev", ""];
+    for parent in parents.map(|name| home.join(name)) {
+        let Ok(entries) = std::fs::read_dir(&parent) else {
+            continue;
+        };
+        let mut dirs: Vec<(SystemTime, PathBuf)> = entries
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| {
+                let hidden = path
+                    .file_name()
+                    .is_none_or(|name| name.to_string_lossy().starts_with('.'));
+                // Directly in home only git repos count: skips Downloads etc.
+                !hidden && path.is_dir() && (parent != home || path.join(".git").exists())
+            })
+            .map(|path| (last_used(&path), path))
+            .collect();
+        dirs.sort_by_key(|(used, _)| std::cmp::Reverse(*used));
+        for (_, path) in dirs {
+            if !found.contains(&path) {
+                found.push(path);
+            }
+        }
+    }
+    found
+}
+
+fn remember_workspace(home: &Path, picked: &Path) {
+    let file = recent_workspaces_file(home);
+    let old = std::fs::read_to_string(&file).unwrap_or_default();
+    let mut lines = vec![picked.display().to_string()];
+    lines.extend(
+        old.lines()
+            .filter(|line| Path::new(line) != picked)
+            .take(19)
+            .map(String::from),
+    );
+    if let Some(dir) = file.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let _ = std::fs::write(&file, lines.join("\n") + "\n");
+}
+
+/// Shows `~` instead of the home path.
+fn tilde(path: &Path, home: &Path) -> String {
+    match path.strip_prefix(home) {
+        Ok(rest) => format!("~/{}", rest.display()),
+        Err(_) => path.display().to_string(),
+    }
+}
+
+/// Folders matching the typed filter. A typed path to an existing folder
+/// (`~/x`, `/x`) comes first so any folder can be opened, listed or not.
+fn filter_folders(all: &[PathBuf], filter: &str, home: &Path) -> Vec<PathBuf> {
+    let needle = filter.trim().to_lowercase();
+    let mut shown = Vec::new();
+    let typed = match filter.trim().strip_prefix('~') {
+        Some(rest) => Some(home.join(rest.trim_start_matches('/'))),
+        None if filter.trim().starts_with('/') => Some(PathBuf::from(filter.trim())),
+        None => None,
+    };
+    if let Some(path) = typed.filter(|p| p.is_dir()) {
+        if path != home && path != Path::new("/") {
+            shown.push(path);
+        }
+    }
+    for path in all {
+        if !shown.contains(path) && tilde(path, home).to_lowercase().contains(&needle) {
+            shown.push(path.clone());
+        }
+    }
+    shown
+}
+
+/// Which list row a mouse click on screen row `row` hit, if any.
+fn clicked_row(list: Rect, offset: usize, len: usize, column: u16, row: u16) -> Option<usize> {
+    let inside = column >= list.x
+        && column < list.x + list.width
+        && row >= list.y
+        && row < list.y + list.height;
+    let index = offset + usize::from(row.checked_sub(list.y)?);
+    (inside && index < len).then_some(index)
+}
+
+/// Asks which project folder to work in, for when Keel was started in a
+/// folder it refuses (home or `/`). Click a folder, or use the arrow keys
+/// and Enter; typing filters the list or takes a path. `None` = cancelled.
+pub fn pick_workspace(home: &Path) -> Result<Option<PathBuf>> {
+    use crossterm::event::{DisableMouseCapture, EnableMouseCapture, MouseButton, MouseEventKind};
+
+    let all = project_folders(home);
+    let mut filter = String::new();
+    let mut state = ListState::default().with_selected(Some(0));
+    let mut list_area = Rect::default();
+    let mut terminal = ratatui::init();
+    crossterm::execute!(std::io::stdout(), EnableMouseCapture)?;
+    let result: Result<Option<PathBuf>> = (|| loop {
+        let shown = filter_folders(&all, &filter, home);
+        if state.selected().is_none_or(|i| i >= shown.len()) {
+            state.select(Some(0));
+        }
+        terminal.draw(|frame| {
+            let [intro, input, list] = Layout::vertical([
+                Constraint::Length(3),
+                Constraint::Length(3),
+                Constraint::Min(3),
+            ])
+            .areas(frame.area());
+            frame.render_widget(
+                Paragraph::new(vec![
+                    Line::from(Span::styled(
+                        "Which project should Keel work in?",
+                        Style::default().fg(TEAL).bold(),
+                    )),
+                    Line::from(Span::styled(
+                        "Click a folder, or use ↑ ↓ and Enter. Type to search or paste a path. Esc quits.",
+                        Style::default().fg(MUTED),
+                    )),
+                ]),
+                intro.inner(Margin::new(1, 0)),
+            );
+            frame.render_widget(
+                Paragraph::new(format!("› {filter}▏")).block(
+                    Block::default()
+                        .borders(Borders::ALL)
+                        .border_style(Style::default().fg(SKY))
+                        .title(" search "),
+                ),
+                input,
+            );
+            let items: Vec<ListItem> = shown
+                .iter()
+                .map(|path| {
+                    let name = path.file_name().map_or_else(
+                        || path.display().to_string(),
+                        |n| n.to_string_lossy().into_owned(),
+                    );
+                    ListItem::new(Line::from(vec![
+                        Span::styled(format!("{name:<28} "), Style::default().bold()),
+                        Span::styled(
+                            format!("{:<44} ", truncate(&tilde(path, home), 44)),
+                            Style::default().fg(MUTED),
+                        ),
+                        Span::styled(relative_time(last_used(path)), Style::default().fg(MUTED)),
+                    ]))
+                })
+                .collect();
+            let block = Block::default()
+                .borders(Borders::ALL)
+                .title(format!(" folders ({}) ", shown.len()));
+            list_area = block.inner(list);
+            frame.render_stateful_widget(
+                List::new(items)
+                    .block(block)
+                    .highlight_style(Style::default().fg(Color::Black).bg(TEAL))
+                    .highlight_symbol("▶ "),
+                list,
+                &mut state,
+            );
+        })?;
+        let selected = state.selected().unwrap_or(0);
+        match event::read()? {
+            Event::Key(key) if key.kind != KeyEventKind::Release => match key.code {
+                KeyCode::Esc => return Ok(None),
+                KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    return Ok(None);
+                }
+                KeyCode::Enter => {
+                    if let Some(path) = shown.get(selected) {
+                        return Ok(Some(path.clone()));
+                    }
+                }
+                KeyCode::Up => state.select(Some(selected.saturating_sub(1))),
+                KeyCode::Down => {
+                    state.select(Some((selected + 1).min(shown.len().saturating_sub(1))))
+                }
+                KeyCode::PageUp => state.select(Some(selected.saturating_sub(10))),
+                KeyCode::PageDown => {
+                    state.select(Some((selected + 10).min(shown.len().saturating_sub(1))))
+                }
+                KeyCode::Backspace => {
+                    filter.pop();
+                }
+                KeyCode::Char(character) => filter.push(character),
+                _ => {}
+            },
+            Event::Paste(text) => filter.push_str(text.trim()),
+            Event::Mouse(mouse) => match mouse.kind {
+                MouseEventKind::Down(MouseButton::Left) => {
+                    let hit = clicked_row(
+                        list_area,
+                        state.offset(),
+                        shown.len(),
+                        mouse.column,
+                        mouse.row,
+                    );
+                    if let Some(path) = hit.and_then(|index| shown.get(index)) {
+                        return Ok(Some(path.clone()));
+                    }
+                }
+                MouseEventKind::ScrollUp => state.select(Some(selected.saturating_sub(1))),
+                MouseEventKind::ScrollDown => {
+                    state.select(Some((selected + 1).min(shown.len().saturating_sub(1))))
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+    })();
+    let _ = crossterm::execute!(std::io::stdout(), DisableMouseCapture);
+    ratatui::restore();
+    if let Ok(Some(path)) = &result {
+        remember_workspace(home, path);
+    }
+    result
+}
+
 fn relative_time(updated: SystemTime) -> String {
     let elapsed = SystemTime::now()
         .duration_since(updated)
@@ -2132,6 +2373,58 @@ mod tests {
         assert_eq!(truncate("hello", 10), "hello");
         assert_eq!(truncate("hello world", 6), "hello…");
         assert_eq!(truncate("ääkkösiä", 4), "ääk…");
+    }
+
+    #[test]
+    fn folder_filter_matches_names_and_takes_typed_paths() {
+        let home = std::env::temp_dir().join(format!("keel-pick-{}", std::process::id()));
+        let alpha = home.join("Projects").join("alpha");
+        let beta = home.join("Projects").join("beta");
+        std::fs::create_dir_all(&alpha).unwrap();
+        std::fs::create_dir_all(&beta).unwrap();
+        std::fs::create_dir_all(home.join("Downloads")).unwrap();
+        std::fs::create_dir_all(home.join("repo").join(".git")).unwrap();
+
+        let all = project_folders(&home);
+        assert!(all.contains(&alpha) && all.contains(&beta));
+        assert!(
+            all.contains(&home.join("repo")),
+            "git repo in home is offered"
+        );
+        assert!(
+            !all.contains(&home.join("Downloads")),
+            "plain home folders are not"
+        );
+
+        assert_eq!(filter_folders(&all, "ALP", &home), vec![alpha.clone()]);
+        let typed = filter_folders(&all, "~/Downloads", &home);
+        assert_eq!(typed.first(), Some(&home.join("Downloads")));
+        assert!(
+            filter_folders(&all, "~", &home).first() != Some(&home),
+            "home itself is never offered"
+        );
+
+        remember_workspace(&home, &beta);
+        assert_eq!(
+            project_folders(&home).first(),
+            Some(&beta),
+            "last pick comes first"
+        );
+        std::fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[test]
+    fn click_maps_to_the_scrolled_row() {
+        let list = Rect::new(1, 7, 60, 5);
+        assert_eq!(clicked_row(list, 0, 3, 10, 7), Some(0));
+        assert_eq!(clicked_row(list, 4, 20, 10, 9), Some(6));
+        assert_eq!(
+            clicked_row(list, 0, 3, 10, 10),
+            None,
+            "below the last folder"
+        );
+        assert_eq!(clicked_row(list, 0, 3, 10, 6), None, "on the border");
+        assert_eq!(clicked_row(list, 0, 3, 0, 7), None, "left of the list");
     }
 
     #[test]
