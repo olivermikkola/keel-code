@@ -883,7 +883,7 @@ impl Agent<'_> {
             if let Some(pruner) = self.ctx.service::<compaction::ToolResultPruner>() {
                 pruner.prune_history(history);
             }
-            let mut reply = match self
+            let streamed = match self
                 .llm
                 .complete_streaming(history, &specs, &mut |c| self.ctx.emit(&c))
             {
@@ -900,9 +900,41 @@ impl Agent<'_> {
                         .log
                         .append("compaction", serde_json::to_value(&report)?);
                     self.llm
-                        .complete_streaming(history, &specs, &mut |c| self.ctx.emit(&c))?
+                        .complete_streaming(history, &specs, &mut |c| self.ctx.emit(&c))
                 }
-                other => other?,
+                other => other,
+            };
+            let mut reply = match streamed {
+                Ok(reply) => reply,
+                // Other errors end the turn as before. A sentinel veto means a tool call
+                // was blocked while it streamed and nothing ran:
+                // tell the model and let it choose another way instead of ending the run.
+                Err(error) => {
+                    let veto = error.downcast::<provider::SentinelVetoed>()?;
+                    let said = if veto.text.is_empty() {
+                        format!(
+                            "[`{}` call blocked by the security sentinel]",
+                            veto.tool_name
+                        )
+                    } else {
+                        veto.text.clone()
+                    };
+                    let feedback = format!(
+                        "[security sentinel] Your `{}` call was blocked before it ran: {}\nNothing was executed. Do not repeat that command; use a safer one, or explain why you cannot.",
+                        veto.tool_name, veto.reason
+                    );
+                    let blocked = Message::Assistant {
+                        text: said,
+                        tool_calls: vec![],
+                    };
+                    self.log
+                        .append("assistant", serde_json::to_value(&blocked)?)?;
+                    self.log
+                        .append("user", serde_json::json!({ "text": feedback }))?;
+                    history.push(blocked);
+                    history.push(Message::User { text: feedback });
+                    continue;
+                }
             };
             if cancel_token.as_ref().is_some_and(|c| c.is_cancelled()) {
                 anyhow::bail!("turn cancelled by client");
@@ -1302,6 +1334,63 @@ mod tests {
                 vec![],
             ))
         }
+    }
+
+    /// Streams a tool call the sentinel blocks once, then answers.
+    struct VetoOnce(Mutex<bool>);
+    impl Llm for VetoOnce {
+        fn complete(&self, _: &[Message], _: &[ToolSpec]) -> Result<Message> {
+            unreachable!("agent uses complete_streaming")
+        }
+        fn complete_streaming(
+            &self,
+            history: &[Message],
+            _: &[ToolSpec],
+            _: &mut dyn FnMut(Chunk),
+        ) -> Result<Message> {
+            let mut vetoed = self.0.lock().unwrap();
+            if !*vetoed {
+                *vetoed = true;
+                return Err(provider::SentinelVetoed {
+                    tool_name: "shell".into(),
+                    reason: "pattern 'rm -rf /' matched parameter 'command'".into(),
+                    text: "Cleaning up.".into(),
+                }
+                .into());
+            }
+            let told = history.iter().any(
+                |m| matches!(m, Message::User { text } if text.starts_with("[security sentinel]")),
+            );
+            Ok(asst(
+                if told {
+                    "done, used a safer way"
+                } else {
+                    "never told"
+                },
+                vec![],
+            ))
+        }
+    }
+
+    #[test]
+    fn sentinel_veto_is_reported_to_the_model_instead_of_ending_the_turn() {
+        let ctx = Context::new();
+        let llm = VetoOnce(Mutex::new(false));
+        let agent = Agent {
+            ctx: &ctx,
+            llm: &llm,
+            tools: vec![Box::new(Echo)],
+            approver: &AllowAll,
+            log: &SessionLog::none(),
+            max_steps: 3,
+        };
+        let mut h = vec![Message::System { text: "sys".into() }];
+        let out = agent.run_turn(&mut h, "clean up").unwrap();
+        assert!(out.contains("done, used a safer way"), "{out}");
+        assert!(h.iter().any(
+            |m| matches!(m, Message::Assistant { text, tool_calls } if text == "Cleaning up." && tool_calls.is_empty())
+        ));
+        assert!(h.iter().any(|m| matches!(m, Message::User { text } if text.contains("rm -rf /") && text.contains("Nothing was executed"))));
     }
 
     #[test]

@@ -459,6 +459,29 @@ impl StreamAcc {
     }
 }
 
+/// Returned by `complete_streaming` when the streaming sentinel blocks a tool call
+/// before it has finished arriving. Nothing was executed; the agent loop tells the
+/// model and continues instead of ending the run.
+#[derive(Debug)]
+pub struct SentinelVetoed {
+    pub tool_name: String,
+    pub reason: String,
+    /// Assistant text streamed before the blocked call.
+    pub text: String,
+}
+
+impl std::fmt::Display for SentinelVetoed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Streaming security sentinel vetoed `{}`: {}",
+            self.tool_name, self.reason
+        )
+    }
+}
+
+impl std::error::Error for SentinelVetoed {}
+
 impl OpenAiCompat {
     fn request(
         &self,
@@ -539,7 +562,7 @@ impl Llm for OpenAiCompat {
             acc = acc.with_prewarm(p.clone());
         }
         const MAX_SSE_LINE_BYTES: usize = 16 * 1024 * 1024; // 16MB maximum SSE line
-        let mut early_abort: Option<String> = None;
+        let mut early_abort: Option<(String, String)> = None;
         let mut reader = BufReader::new(resp.into_body().into_reader());
         loop {
             let mut line = String::new();
@@ -561,9 +584,7 @@ impl Llm for OpenAiCompat {
                     ref reason,
                 } = c
                 {
-                    early_abort = Some(format!(
-                        "Streaming security sentinel vetoed `{tool_name}`: {reason}"
-                    ));
+                    early_abort = Some((tool_name.clone(), reason.clone()));
                 }
                 sink(c);
             }
@@ -571,8 +592,13 @@ impl Llm for OpenAiCompat {
                 break;
             }
         }
-        if let Some(reason) = early_abort {
-            anyhow::bail!("{reason}");
+        if let Some((tool_name, reason)) = early_abort {
+            return Err(SentinelVetoed {
+                tool_name,
+                reason,
+                text: acc.text.trim().to_string(),
+            }
+            .into());
         }
         Ok(acc.finish())
     }
