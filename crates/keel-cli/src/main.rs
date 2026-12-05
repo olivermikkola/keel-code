@@ -443,13 +443,31 @@ fn cli_edit(mut args: Vec<String>) -> anyhow::Result<()> {
 /// Resolves the workspace (`--root`, else the current directory) and refuses
 /// the home folder or `/`: the agent would see shell history, keys and every
 /// other project, and Landlock would let the shell write to all of it.
+/// Started there by hand in a terminal, Keel asks which project to use instead.
 fn workspace_root(root_opt: Option<String>) -> anyhow::Result<std::path::PathBuf> {
+    use std::io::IsTerminal;
+    let explicit = root_opt.is_some();
     let root = match root_opt {
         Some(r) => std::fs::canonicalize(&r).map_err(|e| anyhow::anyhow!("--root {r}: {e}"))?,
         None => std::env::current_dir()?,
     };
     let home = std::env::var_os("HOME").and_then(|h| std::fs::canonicalize(h).ok());
-    if root == std::path::Path::new("/") || Some(&root) == home.as_ref() {
+    let refused =
+        |path: &std::path::Path| path == std::path::Path::new("/") || Some(path) == home.as_deref();
+    let by_hand = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
+    if refused(&root) && !explicit && by_hand {
+        if let Some(home) = &home {
+            if let Some(picked) = tui::pick_workspace(home)? {
+                let picked = std::fs::canonicalize(&picked)?;
+                if !refused(&picked) {
+                    std::env::set_current_dir(&picked)?;
+                    eprintln!("keel: working in {}", picked.display());
+                    return Ok(picked);
+                }
+            }
+        }
+    }
+    if refused(&root) {
         anyhow::bail!(
             "refusing to use {} as the workspace: Keel would see your whole {}. \
              cd into a project folder or pass --root <project>.",
