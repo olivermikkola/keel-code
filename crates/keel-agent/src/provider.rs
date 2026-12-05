@@ -6,6 +6,26 @@ use anyhow::{Context as _, Result};
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader};
 
+/// Returned by [`Llm::complete_streaming`] when the streaming security sentinel
+/// cuts a response stream early on a disallowed tool call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StreamingSentinelVetoError {
+    pub tool_name: String,
+    pub reason: String,
+}
+
+impl std::fmt::Display for StreamingSentinelVetoError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Streaming security sentinel vetoed `{}`: {}",
+            self.tool_name, self.reason
+        )
+    }
+}
+
+impl std::error::Error for StreamingSentinelVetoError {}
+
 pub struct OpenAiCompat {
     pub base_url: String,
     pub api_key: Option<String>,
@@ -539,7 +559,7 @@ impl Llm for OpenAiCompat {
             acc = acc.with_prewarm(p.clone());
         }
         const MAX_SSE_LINE_BYTES: usize = 16 * 1024 * 1024; // 16MB maximum SSE line
-        let mut early_abort: Option<String> = None;
+        let mut early_abort: Option<StreamingSentinelVetoError> = None;
         let mut reader = BufReader::new(resp.into_body().into_reader());
         loop {
             let mut line = String::new();
@@ -561,9 +581,10 @@ impl Llm for OpenAiCompat {
                     ref reason,
                 } = c
                 {
-                    early_abort = Some(format!(
-                        "Streaming security sentinel vetoed `{tool_name}`: {reason}"
-                    ));
+                    early_abort = Some(StreamingSentinelVetoError {
+                        tool_name: tool_name.clone(),
+                        reason: reason.clone(),
+                    });
                 }
                 sink(c);
             }
@@ -571,8 +592,8 @@ impl Llm for OpenAiCompat {
                 break;
             }
         }
-        if let Some(reason) = early_abort {
-            anyhow::bail!("{reason}");
+        if let Some(veto) = early_abort {
+            return Err(anyhow::Error::new(veto));
         }
         Ok(acc.finish())
     }

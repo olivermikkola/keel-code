@@ -866,6 +866,8 @@ impl Agent<'_> {
         let specs: Vec<ToolSpec> = self.tools.iter().map(|t| t.spec()).collect();
 
         let cancel_token = self.ctx.service::<CancelToken>();
+        const MAX_CONSECUTIVE_STREAMING_VETOES: usize = 3;
+        let mut consecutive_streaming_vetoes: usize = 0;
         for step in 0..self.max_steps {
             let step_start_instant = std::time::Instant::now();
             if cancel_token.as_ref().is_some_and(|c| c.is_cancelled()) {
@@ -883,7 +885,7 @@ impl Agent<'_> {
             if let Some(pruner) = self.ctx.service::<compaction::ToolResultPruner>() {
                 pruner.prune_history(history);
             }
-            let mut reply = match self
+            let stream_result = match self
                 .llm
                 .complete_streaming(history, &specs, &mut |c| self.ctx.emit(&c))
             {
@@ -900,9 +902,33 @@ impl Agent<'_> {
                         .log
                         .append("compaction", serde_json::to_value(&report)?);
                     self.llm
-                        .complete_streaming(history, &specs, &mut |c| self.ctx.emit(&c))?
+                        .complete_streaming(history, &specs, &mut |c| self.ctx.emit(&c))
                 }
-                other => other?,
+                other => other,
+            };
+            let mut reply = match stream_result {
+                Ok(reply) => {
+                    consecutive_streaming_vetoes = 0;
+                    reply
+                }
+                Err(error) => {
+                    if let Some(veto) = error.downcast_ref::<provider::StreamingSentinelVetoError>()
+                    {
+                        consecutive_streaming_vetoes += 1;
+                        if consecutive_streaming_vetoes >= MAX_CONSECUTIVE_STREAMING_VETOES {
+                            return Err(error);
+                        }
+                        let feedback = format!(
+                            "[security sentinel blocked `{}`]\n{}\nThe tool call was aborted before execution. Choose a safe alternative or explain why the requested action cannot be performed safely.",
+                            veto.tool_name, veto.reason
+                        );
+                        self.log
+                            .append("user", serde_json::json!({ "text": feedback }))?;
+                        history.push(Message::User { text: feedback });
+                        continue;
+                    }
+                    return Err(error);
+                }
             };
             if cancel_token.as_ref().is_some_and(|c| c.is_cancelled()) {
                 anyhow::bail!("turn cancelled by client");
@@ -2148,5 +2174,72 @@ mod tests {
         assert!(line.contains("3 tool calls"));
         assert!(line.contains("tests: 15 passed (0 regressions)"));
         assert!(line.contains("~3200 tokens"));
+    }
+
+    struct VetoScript(Mutex<Vec<Result<Message>>>);
+    impl Llm for VetoScript {
+        fn complete(&self, _: &[Message], _: &[ToolSpec]) -> Result<Message> {
+            self.0.lock().unwrap().remove(0)
+        }
+        fn complete_streaming(
+            &self,
+            _: &[Message],
+            _: &[ToolSpec],
+            _: &mut dyn FnMut(Chunk),
+        ) -> Result<Message> {
+            self.0.lock().unwrap().remove(0)
+        }
+    }
+
+    #[test]
+    fn streaming_sentinel_veto_feeds_back_and_recovers() {
+        let ctx = Context::new();
+        let llm = VetoScript(Mutex::new(vec![
+            Err(anyhow::Error::new(provider::StreamingSentinelVetoError {
+                tool_name: "shell".into(),
+                reason: "pattern 'rm -rf /' matched parameter 'command'".into(),
+            })),
+            Ok(asst("Used safe cleanup instead", vec![])),
+        ]));
+        let agent = Agent {
+            ctx: &ctx,
+            llm: &llm,
+            tools: vec![Box::new(Echo)],
+            approver: &AllowAll,
+            log: &SessionLog::none(),
+            max_steps: 5,
+        };
+        let mut h = vec![];
+        let res = agent.run_turn(&mut h, "clean up").unwrap();
+        assert_eq!(res, "Used safe cleanup instead");
+        assert!(h.iter().any(|m| matches!(
+            m,
+            Message::User { text }
+                if text.contains("[security sentinel blocked `shell`]")
+                    && text.contains("rm -rf /")
+        )));
+    }
+
+    #[test]
+    fn streaming_sentinel_veto_aborts_after_repeated_consecutive_vetoes() {
+        let ctx = Context::new();
+        let veto = || {
+            Err(anyhow::Error::new(provider::StreamingSentinelVetoError {
+                tool_name: "shell".into(),
+                reason: "destructive wipe".into(),
+            }))
+        };
+        let llm = VetoScript(Mutex::new(vec![veto(), veto(), veto()]));
+        let agent = Agent {
+            ctx: &ctx,
+            llm: &llm,
+            tools: vec![Box::new(Echo)],
+            approver: &AllowAll,
+            log: &SessionLog::none(),
+            max_steps: 10,
+        };
+        let mut h = vec![];
+        let err = agent.run_turn(&mut h, "wipe").unwrap_err().to_string();
+        assert!(err.contains("Streaming security sentinel vetoed `shell`"));
     }
 }
