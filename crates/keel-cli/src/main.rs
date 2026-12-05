@@ -1780,12 +1780,30 @@ fn main() -> anyhow::Result<()> {
     let mut log_opt = take_opt(&mut args, "--log");
     let resume_opt = take_opt(&mut args, "--resume");
     let verify_cmd = take_opt(&mut args, "--verify");
-    let model_opt = take_opt(&mut args, "--model").or_else(|| std::env::var("KEEL_MODEL").ok());
-    let base_url_opt =
-        take_opt(&mut args, "--base-url").or_else(|| std::env::var("KEEL_BASE_URL").ok());
+    let cfg = load_cli_config().inspect_err(|error| {
+        if json_mode {
+            println!(
+                "{}",
+                json!({"type":"done","status":"error","error":format!("{error:#}")})
+            );
+        }
+    })?;
+    let env_non_empty = |k: &str| {
+        std::env::var(k)
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+    };
+    let model_opt = take_opt(&mut args, "--model")
+        .or_else(|| env_non_empty("KEEL_MODEL"))
+        .or(cfg.model);
+    let base_url_opt = take_opt(&mut args, "--base-url")
+        .or_else(|| env_non_empty("KEEL_BASE_URL"))
+        .or(cfg.base_url);
     let api_key_opt = take_opt(&mut args, "--api-key")
-        .or_else(|| std::env::var("KEEL_API_KEY").ok())
-        .or_else(|| std::env::var("DEEPSEEK_API_KEY").ok());
+        .or_else(|| env_non_empty("KEEL_API_KEY"))
+        .or_else(|| env_non_empty("DEEPSEEK_API_KEY"))
+        .or(cfg.api_key);
 
     let runs: usize = take_opt(&mut args, "--runs")
         .and_then(|r| r.parse().ok())
@@ -1889,16 +1907,16 @@ fn main() -> anyhow::Result<()> {
         }
     }
 
-    let model_name = model_opt.unwrap_or_else(|| "deepseek-chat".into());
-    let base_url = base_url_opt.unwrap_or_else(|| {
-        if model_name.contains("kat-coder") || model_name.contains("kat") {
-            "http://127.0.0.1:8085/v1".into()
-        } else if model_name.contains("bonsai") || model_name.contains("qwen") {
-            "http://127.0.0.1:8080/v1".into()
-        } else {
-            "https://api.deepseek.com".into()
-        }
-    });
+    let (model_name, base_url) =
+        resolve_provider_settings(model_opt, base_url_opt, api_key_opt.as_deref(), dump_config)
+            .inspect_err(|error| {
+                if json_mode {
+                    println!(
+                        "{}",
+                        json!({"type":"done","status":"error","error":format!("{error:#}")})
+                    );
+                }
+            })?;
 
     if tui_mode {
         return tui::run(tui::Config {
@@ -2805,4 +2823,301 @@ fn take_all_opts(a: &mut Vec<String>, f: &str) -> Vec<String> {
         out.push(v);
     }
     out
+}
+
+#[derive(Default, Debug, PartialEq, Eq)]
+struct CliConfig {
+    base_url: Option<String>,
+    model: Option<String>,
+    api_key: Option<String>,
+}
+
+fn load_cli_config_from(path: &std::path::Path) -> anyhow::Result<CliConfig> {
+    let raw = match std::fs::read_to_string(path) {
+        Ok(raw) => raw,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(CliConfig::default()),
+        Err(err) => {
+            return Err(err).with_context(|| format!("reading config file {}", path.display()))
+        }
+    };
+    let val: serde_json::Value = serde_json::from_str(&raw)
+        .with_context(|| format!("invalid JSON in config file {}", path.display()))?;
+    anyhow::ensure!(
+        val.is_object(),
+        "config file {} must contain a JSON object",
+        path.display()
+    );
+    let non_empty = |key: &str| {
+        val.get(key)
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+    };
+    Ok(CliConfig {
+        base_url: non_empty("base_url"),
+        model: non_empty("model"),
+        api_key: non_empty("api_key"),
+    })
+}
+
+fn load_cli_config() -> anyhow::Result<CliConfig> {
+    let base = std::env::var_os("KEEL_HOME")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(std::path::PathBuf::from);
+    let Some(home) = base else {
+        return Ok(CliConfig::default());
+    };
+    load_cli_config_from(&home.join(".keel").join("config.json"))
+}
+
+fn probe_openai_models(addr: &str) -> Option<String> {
+    use std::io::{Read, Write};
+    use std::net::{SocketAddr, TcpStream};
+    use std::time::Duration;
+
+    let sock: SocketAddr = addr.parse().ok()?;
+    let mut stream = TcpStream::connect_timeout(&sock, Duration::from_millis(150)).ok()?;
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(300)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(150)));
+    let req = format!("GET /v1/models HTTP/1.0\r\nHost: {addr}\r\n\r\n");
+    stream.write_all(req.as_bytes()).ok()?;
+    let mut buf = Vec::new();
+    let _ = stream.take(64 * 1024).read_to_end(&mut buf);
+    let text = String::from_utf8_lossy(&buf);
+    let (head, body) = text.split_once("\r\n\r\n")?;
+    let status_line = head.lines().next()?;
+    if !status_line.contains(" 200 ") {
+        return None;
+    }
+    let val: serde_json::Value = serde_json::from_str(body.trim()).ok()?;
+    val.get("data")?
+        .as_array()?
+        .first()?
+        .get("id")?
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+}
+
+fn local_addr_from_url(url: &str) -> Option<String> {
+    let rest = url
+        .strip_prefix("http://")
+        .or_else(|| url.strip_prefix("https://"))?;
+    let host_port = rest.split('/').next()?;
+    let (host, port) = host_port.split_once(':')?;
+    let ip = match host {
+        "127.0.0.1" | "localhost" => "127.0.0.1",
+        _ => return None,
+    };
+    if port.is_empty() || !port.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    Some(format!("{ip}:{port}"))
+}
+
+fn probe_local_server(explicit_addr: Option<&str>) -> Option<(String, String)> {
+    if let Some(addr) = explicit_addr {
+        return probe_openai_models(addr).map(|model| (model, format!("http://{addr}/v1")));
+    }
+    for addr in ["127.0.0.1:8080", "127.0.0.1:8085", "127.0.0.1:11434"] {
+        if let Some(model) = probe_openai_models(addr) {
+            return Some((model, format!("http://{addr}/v1")));
+        }
+    }
+    None
+}
+
+fn find_sample_local_model_hint() -> Option<String> {
+    let home = std::env::var_os("HOME").map(std::path::PathBuf::from)?;
+    let dirs = [
+        home.join(".local/share/keel-desktop/models"),
+        home.join("Models"),
+    ];
+    for dir in dirs {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) == Some("gguf") {
+                return Some(path.to_string_lossy().into_owned());
+            }
+        }
+    }
+    None
+}
+
+fn infer_base_url_for_model(model: &str) -> String {
+    if model.contains("kat-coder") || model.contains("kat") {
+        "http://127.0.0.1:8085/v1".into()
+    } else if model.contains("bonsai") || model.contains("qwen") {
+        "http://127.0.0.1:8080/v1".into()
+    } else {
+        "https://api.deepseek.com".into()
+    }
+}
+
+fn resolve_provider_settings(
+    model_opt: Option<String>,
+    base_url_opt: Option<String>,
+    api_key: Option<&str>,
+    dump_config: bool,
+) -> anyhow::Result<(String, String)> {
+    resolve_provider_settings_with_probe(
+        model_opt,
+        base_url_opt,
+        api_key,
+        dump_config,
+        probe_local_server,
+    )
+}
+
+fn resolve_provider_settings_with_probe<F>(
+    model_opt: Option<String>,
+    base_url_opt: Option<String>,
+    api_key: Option<&str>,
+    dump_config: bool,
+    probe: F,
+) -> anyhow::Result<(String, String)>
+where
+    F: FnOnce(Option<&str>) -> Option<(String, String)>,
+{
+    match (model_opt, base_url_opt) {
+        (Some(m), Some(u)) => Ok((m, u)),
+        (Some(m), None) => {
+            let u = infer_base_url_for_model(&m);
+            Ok((m, u))
+        }
+        (None, Some(u)) => {
+            let m = if let Some(addr) = local_addr_from_url(&u) {
+                probe(Some(&addr))
+                    .map(|(detected, _)| detected)
+                    .unwrap_or_else(|| "local-model".into())
+            } else {
+                "deepseek-chat".into()
+            };
+            Ok((m, u))
+        }
+        (None, None) => {
+            if api_key.is_some_and(|k| !k.trim().is_empty()) {
+                return Ok(("deepseek-chat".into(), "https://api.deepseek.com".into()));
+            }
+            if let Some((detected_model, detected_url)) = probe(None) {
+                return Ok((detected_model, detected_url));
+            }
+            if dump_config {
+                return Ok(("local-model".into(), "http://127.0.0.1:8080/v1".into()));
+            }
+            let model_hint = find_sample_local_model_hint()
+                .unwrap_or_else(|| "~/.local/share/keel-desktop/models/<model>.gguf".into());
+            anyhow::bail!(
+                "no local model server is running on 127.0.0.1:8080 (or :8085/:11434) and no API key is set.\n\
+                 Start a local llama-server:\n  \
+                 llama-server -m {model_hint} --port 8080\n\
+                 Or pass --base-url <url> --model <name> (or save them in ~/.keel/config.json)."
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        load_cli_config_from, local_addr_from_url, resolve_provider_settings_with_probe, CliConfig,
+    };
+
+    #[test]
+    fn cli_config_reads_optional_fields() {
+        let dir = std::env::temp_dir().join(format!("keel_cfg_test_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("config.json");
+        std::fs::write(
+            &path,
+            r#"{"base_url":"http://127.0.0.1:8080/v1","model":"bonsai-9b","api_key":""}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            load_cli_config_from(&path).unwrap(),
+            CliConfig {
+                base_url: Some("http://127.0.0.1:8080/v1".into()),
+                model: Some("bonsai-9b".into()),
+                api_key: None,
+            }
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cli_config_missing_file_returns_default() {
+        let path =
+            std::env::temp_dir().join(format!("keel_cfg_missing_{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(load_cli_config_from(&path).unwrap(), CliConfig::default());
+    }
+
+    #[test]
+    fn cli_config_invalid_json_returns_error() {
+        let dir = std::env::temp_dir().join(format!("keel_cfg_bad_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("config.json");
+        std::fs::write(&path, "{not valid json").unwrap();
+        let err = load_cli_config_from(&path).unwrap_err().to_string();
+        assert!(err.contains("invalid JSON in config file"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_provider_prefers_local_probe_when_unconfigured() {
+        let res = resolve_provider_settings_with_probe(None, None, None, false, |addr| {
+            assert_eq!(addr, None);
+            Some(("bonsai-9b".into(), "http://127.0.0.1:8080/v1".into()))
+        })
+        .unwrap();
+        assert_eq!(res, ("bonsai-9b".into(), "http://127.0.0.1:8080/v1".into()));
+    }
+
+    #[test]
+    fn resolve_provider_probes_explicit_local_base_url() {
+        assert_eq!(
+            local_addr_from_url("http://localhost:8199/v1").as_deref(),
+            Some("127.0.0.1:8199")
+        );
+        let res = resolve_provider_settings_with_probe(
+            None,
+            Some("http://localhost:8199/v1".into()),
+            None,
+            false,
+            |addr| {
+                assert_eq!(addr, Some("127.0.0.1:8199"));
+                Some(("qwen-local".into(), "http://127.0.0.1:8199/v1".into()))
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            res,
+            ("qwen-local".into(), "http://localhost:8199/v1".into())
+        );
+    }
+
+    #[test]
+    fn resolve_provider_fails_clearly_when_no_server_and_no_key() {
+        let err = resolve_provider_settings_with_probe(None, None, None, false, |_| None)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("no local model server is running"));
+        assert!(err.contains("llama-server"));
+    }
+
+    #[test]
+    fn resolve_provider_keeps_deepseek_when_api_key_is_present() {
+        let res =
+            resolve_provider_settings_with_probe(None, None, Some("sk-test"), false, |_| None)
+                .unwrap();
+        assert_eq!(
+            res,
+            ("deepseek-chat".into(), "https://api.deepseek.com".into())
+        );
+    }
 }
