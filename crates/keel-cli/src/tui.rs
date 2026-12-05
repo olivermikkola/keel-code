@@ -2092,7 +2092,27 @@ fn project_folders(home: &Path) -> Vec<PathBuf> {
         .filter(|path| path.is_dir())
         .collect();
     let parents = ["Projects", "projects", "code", "src", "dev", ""];
+    // On case-insensitive disks (macOS) `Projects` and `projects` are one
+    // folder: scan each real folder once.
+    let mut scanned = Vec::new();
     for parent in parents.map(|name| home.join(name)) {
+        let Ok(real) = std::fs::canonicalize(&parent) else {
+            continue;
+        };
+        #[cfg(unix)]
+        let identity = {
+            use std::os::unix::fs::MetadataExt;
+            let Ok(meta) = std::fs::metadata(&real) else {
+                continue;
+            };
+            format!("{}:{}", meta.dev(), meta.ino())
+        };
+        #[cfg(not(unix))]
+        let identity = real.display().to_string().to_lowercase();
+        if scanned.contains(&identity) {
+            continue;
+        }
+        scanned.push(identity);
         let Ok(entries) = std::fs::read_dir(&parent) else {
             continue;
         };
@@ -2384,6 +2404,9 @@ mod tests {
         std::fs::create_dir_all(&beta).unwrap();
         std::fs::create_dir_all(home.join("Downloads")).unwrap();
         std::fs::create_dir_all(home.join("repo").join(".git")).unwrap();
+        // Stands in for a case-insensitive disk, where `projects` is `Projects`.
+        #[cfg(unix)]
+        let _ = std::os::unix::fs::symlink(home.join("Projects"), home.join("projects"));
 
         let all = project_folders(&home);
         assert!(all.contains(&alpha) && all.contains(&beta));
@@ -2396,7 +2419,11 @@ mod tests {
             "plain home folders are not"
         );
 
-        assert_eq!(filter_folders(&all, "ALP", &home), vec![alpha.clone()]);
+        assert_eq!(
+            filter_folders(&all, "ALP", &home),
+            vec![alpha.clone()],
+            "listed once"
+        );
         let typed = filter_folders(&all, "~/Downloads", &home);
         assert_eq!(typed.first(), Some(&home.join("Downloads")));
         assert!(
