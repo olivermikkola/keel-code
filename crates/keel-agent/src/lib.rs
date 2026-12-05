@@ -726,41 +726,68 @@ impl Agent<'_> {
     ///
     /// Returns `(recovered_tool_calls, cleaned_text)` with raw tool markup removed from text.
     pub fn fallback_parse_text_tool_calls(text: &str) -> (Vec<ToolCall>, String) {
+        Self::fallback_parse_text_tool_calls_with_allowed(text, None)
+    }
+
+    /// Same as [`Self::fallback_parse_text_tool_calls`], but ignores JSON blocks whose
+    /// `"name"` is not in `allowed_tools` (preventing e.g. a `package.json` code fence
+    /// from being mistaken for a tool call).
+    pub fn fallback_parse_text_tool_calls_for(
+        text: &str,
+        allowed_tools: &[&str],
+    ) -> (Vec<ToolCall>, String) {
+        Self::fallback_parse_text_tool_calls_with_allowed(text, Some(allowed_tools))
+    }
+
+    fn fallback_parse_text_tool_calls_with_allowed(
+        text: &str,
+        allowed_tools: Option<&[&str]>,
+    ) -> (Vec<ToolCall>, String) {
         let mut out = Vec::new();
         let mut cleaned = text.to_string();
+        let is_allowed = |name: &str| {
+            allowed_tools
+                .map(|list| list.contains(&name))
+                .unwrap_or(true)
+        };
 
         // 1. XML-style tool calls: <tool_call>, <function_call>
         for (open_tag, close_tag) in [
             ("<tool_call>", "</tool_call>"),
             ("<function_call>", "</function_call>"),
         ] {
-            while let Some(start) = cleaned.find(open_tag) {
+            let mut search_from = 0;
+            while let Some(rel_start) = cleaned[search_from..].find(open_tag) {
+                let start = search_from + rel_start;
                 let after = &cleaned[start + open_tag.len()..];
                 let Some(end) = after.find(close_tag) else {
                     break;
                 };
                 let inner = after[..end].trim();
+                let mut matched = false;
                 if let Ok(v) = serde_json::from_str::<Value>(inner) {
                     if let Some(name) = v
                         .get("name")
                         .or_else(|| v.get("tool"))
                         .and_then(|v| v.as_str())
+                        .filter(|name| is_allowed(name))
                     {
-                        let args = v
-                            .get("arguments")
-                            .or_else(|| v.get("args"))
-                            .or_else(|| v.get("parameters"))
-                            .cloned()
-                            .unwrap_or_else(|| json_without_name(&v));
+                        let args = extract_fallback_args(&v);
                         out.push(ToolCall {
                             id: format!("fallback-{}", out.len() + 1),
                             name: name.to_string(),
                             args,
                         });
+                        matched = true;
                     }
                 }
                 let total_len = open_tag.len() + end + close_tag.len();
-                cleaned.replace_range(start..start + total_len, "");
+                if matched {
+                    cleaned.replace_range(start..start + total_len, "");
+                    search_from = start;
+                } else {
+                    search_from = start + total_len;
+                }
             }
         }
 
@@ -769,7 +796,9 @@ impl Agent<'_> {
         }
 
         // 2. Fenced ```json or ```tool_call blocks containing {"name": ..., "arguments": ...}
-        while let Some(fence) = cleaned.find("```") {
+        let mut search_from = 0;
+        while let Some(rel_fence) = cleaned[search_from..].find("```") {
+            let fence = search_from + rel_fence;
             let after_fence = &cleaned[fence + 3..];
             let Some(nl) = after_fence.find('\n') else {
                 break;
@@ -779,29 +808,26 @@ impl Agent<'_> {
                 break;
             };
             let candidate = body_start[..close].trim();
+            let total_len = 3 + nl + 1 + close + 3;
             if let Ok(v) = serde_json::from_str::<Value>(candidate) {
                 if let Some(name) = v
                     .get("name")
                     .or_else(|| v.get("tool"))
                     .and_then(|v| v.as_str())
+                    .filter(|name| is_allowed(name))
                 {
-                    let args = v
-                        .get("arguments")
-                        .or_else(|| v.get("args"))
-                        .or_else(|| v.get("parameters"))
-                        .cloned()
-                        .unwrap_or_else(|| json_without_name(&v));
+                    let args = extract_fallback_args(&v);
                     out.push(ToolCall {
                         id: format!("fallback-{}", out.len() + 1),
                         name: name.to_string(),
                         args,
                     });
-                    let total_len = 3 + nl + 1 + close + 3;
                     cleaned.replace_range(fence..fence + total_len, "");
+                    search_from = fence;
                     continue;
                 }
             }
-            break;
+            search_from = fence + total_len;
         }
 
         (out, cleaned.trim().to_string())
@@ -939,7 +965,9 @@ impl Agent<'_> {
             } = reply
             {
                 if tool_calls.is_empty() {
-                    let (recovered, cleaned) = Self::fallback_parse_text_tool_calls(text);
+                    let allowed: Vec<&str> = specs.iter().map(|s| s.name.as_str()).collect();
+                    let (recovered, cleaned) =
+                        Self::fallback_parse_text_tool_calls_for(text, &allowed);
                     if !recovered.is_empty() {
                         *tool_calls = recovered;
                         *text = cleaned;
@@ -1178,6 +1206,14 @@ impl Agent<'_> {
         let Some(tool) = self.tools.iter().find(|t| t.spec().name == call.name) else {
             return format!("error: unknown tool `{}`", call.name);
         };
+        if let Some(parse_err) = call.args.get("__keel_parse_error").and_then(|v| v.as_str()) {
+            let out = format!(
+                "error: malformed JSON arguments for `{}` ({parse_err}). Retry the tool call with a valid JSON object matching the tool schema.",
+                call.name
+            );
+            self.ctx.emit(&ToolResult(call.id.clone(), out.clone()));
+            return out;
+        }
         // Early security sentinel check
         if let Some(sentinel) = self.ctx.service::<Arc<interceptor::StreamingSentinel>>() {
             let mut fields = std::collections::HashMap::new();
@@ -1271,6 +1307,21 @@ impl Agent<'_> {
             }
         }
     }
+}
+
+fn extract_fallback_args(v: &Value) -> Value {
+    let raw = v
+        .get("arguments")
+        .or_else(|| v.get("args"))
+        .or_else(|| v.get("parameters"))
+        .cloned()
+        .unwrap_or_else(|| json_without_name(v));
+    if let Value::String(s) = &raw {
+        if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(s.trim()) {
+            return Value::Object(map);
+        }
+    }
+    raw
 }
 
 fn json_without_name(v: &Value) -> Value {
@@ -2241,5 +2292,56 @@ mod tests {
         let mut h = vec![];
         let err = agent.run_turn(&mut h, "wipe").unwrap_err().to_string();
         assert!(err.contains("Streaming security sentinel vetoed `shell`"));
+    }
+
+    #[test]
+    fn fallback_parser_skips_code_fences_ignores_unknown_json_and_unwraps_string_args() {
+        let text = "Here is the snippet:\n```rust\nfn main() {}\n```\nAnd package.json:\n```json\n{\"name\": \"my-app\", \"version\": \"1.0.0\"}\n```\nNow reading:\n```json\n{\"name\": \"read_file\", \"arguments\": \"{\\\"path\\\": \\\"src/lib.rs\\\"}\"}\n```";
+        let (calls, cleaned) = Agent::fallback_parse_text_tool_calls_for(text, &["read_file"]);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name, "read_file");
+        assert_eq!(calls[0].args["path"], "src/lib.rs");
+        assert!(cleaned.contains("fn main() {}"));
+        assert!(cleaned.contains("\"my-app\""));
+    }
+
+    #[test]
+    fn malformed_tool_call_json_returns_actionable_error_and_recovers() {
+        let ctx = Context::new();
+        let llm = Script(Mutex::new(vec![
+            asst(
+                "",
+                vec![ToolCall {
+                    id: "c1".into(),
+                    name: "echo".into(),
+                    args: provider::parse_tool_args("{\"msg\": \"unterminated"),
+                }],
+            ),
+            asst(
+                "",
+                vec![ToolCall {
+                    id: "c2".into(),
+                    name: "echo".into(),
+                    args: serde_json::json!({"msg": "fixed"}),
+                }],
+            ),
+            asst("Recovered cleanly", vec![]),
+        ]));
+        let agent = Agent {
+            ctx: &ctx,
+            llm: &llm,
+            tools: vec![Box::new(Echo)],
+            approver: &AllowAll,
+            log: &SessionLog::none(),
+            max_steps: 5,
+        };
+        let mut h = vec![];
+        let res = agent.run_turn(&mut h, "test recovery").unwrap();
+        assert_eq!(res, "Recovered cleanly");
+        assert!(h.iter().any(|m| matches!(
+            m,
+            Message::Tool { id, content }
+                if id == "c1" && content.contains("error: malformed JSON arguments for `echo`")
+        )));
     }
 }

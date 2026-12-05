@@ -258,21 +258,59 @@ fn partial_close_think_tag_len(s: &str) -> usize {
     0
 }
 
+/// Parse raw JSON tool-call arguments from a provider response.
+///
+/// Handles empty strings (treated as `{}`), double-encoded JSON strings that
+/// small local models often emit (`"{\"path\":\"a.rs\"}"`), and preserves a
+/// structured parse-error marker instead of silently collapsing malformed JSON
+/// to `null`.
+pub(crate) fn parse_tool_args(raw: &str) -> Value {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return json!({});
+    }
+    match serde_json::from_str::<Value>(trimmed) {
+        Ok(Value::String(inner)) => {
+            if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(inner.trim()) {
+                Value::Object(map)
+            } else {
+                Value::String(inner)
+            }
+        }
+        Ok(v) => v,
+        Err(err) => json!({
+            "__keel_parse_error": err.to_string(),
+            "__keel_raw_arguments": trimmed.chars().take(400).collect::<String>(),
+        }),
+    }
+}
+
 pub fn parse_reply(body: &Value) -> Result<Message> {
     let msg = &body["choices"][0]["message"];
     anyhow::ensure!(msg.is_object(), "malformed response: {body}");
     let raw_text = msg["content"].as_str().unwrap_or("");
     let text = strip_think_tags(raw_text);
     let mut tool_calls = Vec::new();
-    for c in msg["tool_calls"].as_array().into_iter().flatten() {
+    for (idx, c) in msg["tool_calls"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .enumerate()
+    {
         let raw = c["function"]["arguments"].as_str().unwrap_or("{}");
+        let raw_id = c["id"].as_str().unwrap_or_default().trim();
+        let id = if raw_id.is_empty() {
+            format!("call-{}", idx + 1)
+        } else {
+            raw_id.to_string()
+        };
         tool_calls.push(ToolCall {
-            id: c["id"].as_str().unwrap_or_default().to_string(),
+            id,
             name: c["function"]["name"]
                 .as_str()
                 .unwrap_or_default()
                 .to_string(),
-            args: serde_json::from_str(raw).unwrap_or(Value::Null),
+            args: parse_tool_args(raw),
         });
     }
     Ok(Message::Assistant { text, tool_calls })
@@ -465,11 +503,15 @@ impl StreamAcc {
             .calls
             .into_iter()
             .filter(|c| !c.1.is_empty())
-            .map(|(id, name, args)| ToolCall {
-                id,
+            .enumerate()
+            .map(|(idx, (id, name, args))| ToolCall {
+                id: if id.trim().is_empty() {
+                    format!("call-{}", idx + 1)
+                } else {
+                    id
+                },
                 name,
-                args: serde_json::from_str(if args.is_empty() { "{}" } else { &args })
-                    .unwrap_or(Value::Null),
+                args: parse_tool_args(&args),
             })
             .collect();
         Message::Assistant {
@@ -816,5 +858,26 @@ mod tests {
 
         // No illegal tool role following user or orphan remaining
         assert_eq!(wire.len(), 5);
+    }
+
+    #[test]
+    fn stream_finish_handles_missing_id_double_encoded_and_malformed_args() {
+        let mut acc = StreamAcc::default();
+        acc.feed(
+            r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"read_file","arguments":"\"{\\\"path\\\":\\\"a.rs\\\"}\""}}]}}]}"#,
+        )
+        .unwrap();
+        acc.feed(
+            r#"data: {"choices":[{"delta":{"tool_calls":[{"index":1,"id":"c2","function":{"name":"read_file","arguments":"{\"path\":\"broken"}}]}}]}"#,
+        )
+        .unwrap();
+        let Message::Assistant { tool_calls, .. } = acc.finish() else {
+            panic!("expected assistant message");
+        };
+        assert_eq!(tool_calls.len(), 2);
+        assert_eq!(tool_calls[0].id, "call-1");
+        assert_eq!(tool_calls[0].args["path"], "a.rs");
+        assert_eq!(tool_calls[1].id, "c2");
+        assert!(tool_calls[1].args["__keel_parse_error"].is_string());
     }
 }
