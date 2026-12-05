@@ -407,7 +407,9 @@ impl StreamAcc {
 
             if let Some(ref sentinel) = self.sentinel {
                 if !slot.1.is_empty() {
-                    if let Some(veto) = sentinel.inspect(&slot.1, parser.fields()) {
+                    if let Some(veto) =
+                        sentinel.inspect_streaming(&slot.1, parser.fields(), parser.open_field())
+                    {
                         out.push(Chunk::SentinelVeto {
                             tool_name: slot.1.clone(),
                             reason: veto.reason,
@@ -654,6 +656,34 @@ mod tests {
             tool_calls.is_empty(),
             "Vetoed tool calls must be purged from finished assistant message"
         );
+    }
+
+    #[test]
+    fn stream_acc_does_not_veto_rm_of_a_path_split_across_chunks() {
+        use crate::interceptor::StreamingSentinel;
+        use std::sync::Arc;
+
+        let sentinel = Arc::new(StreamingSentinel::default());
+        let mut acc = StreamAcc::new().with_sentinel(sentinel);
+        let lines = [
+            r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"shell","arguments":"{\"command\":\"rm -rf /"}}]}}]}"#,
+            r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"tmp/t\"}"}}]}}]}"#,
+            "data: [DONE]",
+        ];
+        let mut chunks = vec![];
+        for l in lines {
+            chunks.extend(acc.feed(l).unwrap());
+        }
+        assert!(
+            !chunks
+                .iter()
+                .any(|c| matches!(c, Chunk::SentinelVeto { .. })),
+            "rm -rf /tmp/t must not be vetoed"
+        );
+        let Message::Assistant { tool_calls, .. } = acc.finish() else {
+            panic!("expected assistant message");
+        };
+        assert_eq!(tool_calls.len(), 1);
     }
 
     #[test]

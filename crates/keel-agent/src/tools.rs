@@ -234,6 +234,10 @@ pub fn is_destructive_command(cmd: &str) -> Option<&'static str> {
             "destructive workspace directory wipe (`rm -rf .`)",
         ),
         (
+            "rm -rf ..",
+            "destructive parent directory removal (`rm -rf ..`)",
+        ),
+        (
             "rm -rf *",
             "destructive workspace wildcard wipe (`rm -rf *`)",
         ),
@@ -256,7 +260,8 @@ pub fn is_destructive_command(cmd: &str) -> Option<&'static str> {
     ];
 
     for (pat, reason) in dangerous_patterns {
-        if trimmed.contains(pat) {
+        // `rm` patterns name an exact target: `rm -rf .` must not match `rm -rf ./build`.
+        if crate::interceptor::pattern_matches(trimmed, pat, false) {
             return Some(reason);
         }
     }
@@ -1498,6 +1503,27 @@ mod tests {
         assert!(is_destructive_command("rm -rf .git").is_some());
         assert!(is_destructive_command("rm -rf *").is_some());
         assert!(is_destructive_command("echo ok").is_none());
+        for safe in [
+            "rm -rf /tmp/t",
+            "rm -rf ./build",
+            "rm -rf .venv __pycache__",
+            "rm -rf .github/old-workflows",
+            "rm -rf *.o",
+        ] {
+            assert!(is_destructive_command(safe).is_none(), "blocked: {safe}");
+        }
+        for bad in [
+            "rm -rf /*",
+            "rm -rf .",
+            "rm -rf ./",
+            "rm -rf ./*",
+            "rm -rf ..",
+            "rm -rf .git/",
+            "cd src && rm -rf * ; ls",
+            "rm -rf ./build && rm -rf .",
+        ] {
+            assert!(is_destructive_command(bad).is_some(), "allowed: {bad}");
+        }
 
         let sh = Shell::new(ws.clone());
         let sh_err = sh.run(&json!({"command": "rm -rf .git"}));
