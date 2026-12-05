@@ -123,6 +123,16 @@ impl IncrementalArgParser {
     pub fn raw(&self) -> &str {
         &self.raw_buffer
     }
+
+    /// The key whose string value is still being streamed, if any. Its value so far
+    /// is only a prefix of what the model will send.
+    pub fn open_field(&self) -> Option<&str> {
+        if self.in_string {
+            self.current_key.as_deref()
+        } else {
+            None
+        }
+    }
 }
 
 /// Operational mode for the Streaming Sentinel.
@@ -203,6 +213,35 @@ pub fn matches_tool_name(rule_tool: &str, candidate_tool: &str) -> bool {
             return true;
         }
         false
+    })
+}
+
+/// Shell patterns whose last word is a path target (`rm -rf /`, `rm -rf .git`,
+/// `chmod 777 /`) name that exact target, not every path that starts with it.
+fn is_path_target_pattern(pattern: &str) -> bool {
+    let mut words = pattern.split_whitespace();
+    let first = words.next().unwrap_or("");
+    let last = words.last().unwrap_or("");
+    matches!(first, "rm" | "chmod") && last.starts_with(['/', '~', '$', '.', '*'])
+}
+
+/// Substring match, except that a path-target pattern must end where the path ends:
+/// `rm -rf /` matches `rm -rf /`, `rm -rf /*` and `rm -rf / && ls`, but not
+/// `rm -rf /tmp/build`. While the value is still streaming, a match at its very end
+/// is not decided yet.
+pub(crate) fn pattern_matches(value: &str, pattern: &str, still_streaming: bool) -> bool {
+    if !is_path_target_pattern(pattern) {
+        return value.contains(pattern);
+    }
+    value.match_indices(pattern).any(|(start, m)| {
+        let rest = &value[start + m.len()..];
+        // `rm -rf ~/` and `rm -rf /*` name the same target as `rm -rf ~` and `rm -rf /`.
+        let rest = rest.strip_prefix('/').unwrap_or(rest);
+        let rest = rest.strip_prefix('*').unwrap_or(rest);
+        match rest.chars().next() {
+            None => !still_streaming,
+            Some(c) => c.is_whitespace() || matches!(c, ';' | '&' | '|' | ')' | '"' | '\'' | '`'),
+        }
     })
 }
 
@@ -352,11 +391,25 @@ impl StreamingSentinel {
         *self.mode.read().expect("lock poisoned")
     }
 
-    /// Inspect a streaming tool call argument map and check for early veto triggers.
+    /// Inspect a complete tool call argument map and check for veto triggers.
     pub fn inspect(
         &self,
         tool_name: &str,
         parsed_fields: &HashMap<String, String>,
+    ) -> Option<VetoEvent> {
+        self.inspect_streaming(tool_name, parsed_fields, None)
+    }
+
+    /// Like [`Self::inspect`], for arguments that are still streaming in. `open_field`
+    /// names the value that is not finished yet (see
+    /// [`IncrementalArgParser::open_field`]): a path target at its very end is not
+    /// judged until more text arrives, so `rm -rf /` is not vetoed while the model is
+    /// still typing `rm -rf /tmp/build`.
+    pub fn inspect_streaming(
+        &self,
+        tool_name: &str,
+        parsed_fields: &HashMap<String, String>,
+        open_field: Option<&str>,
     ) -> Option<VetoEvent> {
         let mode = self.mode();
         if mode == SentinelMode::Disabled {
@@ -374,6 +427,7 @@ impl StreamingSentinel {
             }
 
             if let Some(val) = parsed_fields.get(&rule.parameter_key) {
+                let still_streaming = open_field == Some(rule.parameter_key.as_str());
                 let norm_val = val
                     .split_whitespace()
                     .collect::<Vec<_>>()
@@ -385,7 +439,9 @@ impl StreamingSentinel {
                         .collect::<Vec<_>>()
                         .join(" ")
                         .to_ascii_lowercase();
-                    if val.contains(pattern) || norm_val.contains(&norm_pat) {
+                    if pattern_matches(val, pattern, still_streaming)
+                        || pattern_matches(&norm_val, &norm_pat, still_streaming)
+                    {
                         let event = VetoEvent {
                             id: format!("veto-{}", self.veto_count.fetch_add(1, Ordering::SeqCst) + 1),
                             category: rule.category.clone(),
@@ -696,6 +752,68 @@ mod tests {
         assert_eq!(veto.category, VetoCategory::DestructiveCommand);
         assert_eq!(veto.matched_pattern, "rm -rf /");
         assert_eq!(sentinel.veto_history().len(), 1);
+    }
+
+    #[test]
+    fn sentinel_destructive_rule_names_exact_targets_not_path_prefixes() {
+        let sentinel = StreamingSentinel::default();
+        for safe in [
+            "rm -rf /tmp/t",
+            "mkdir -p /tmp/t && rm -rf /tmp/t",
+            "rm -rf ~/scratch/build",
+            "rm -rf $HOME/.cache/pip",
+            "rm -rf /etc-backup-copy",
+            "chmod 777 /tmp/socket",
+        ] {
+            assert!(
+                sentinel.check_command(safe).is_none(),
+                "vetoed safe command: {safe}"
+            );
+        }
+        for bad in [
+            "rm -rf /",
+            "rm -rf /*",
+            "rm -rf / --no-preserve-root",
+            "rm -rf ~",
+            "rm -rf ~/",
+            "rm -rf $HOME",
+            "rm -rf /etc",
+            "cd x && rm -rf /; echo done",
+            "rm -rf /tmp/t && rm -rf /",
+            "RM -RF  /",
+            "chmod -R 777 /",
+        ] {
+            assert!(
+                sentinel.check_command(bad).is_some(),
+                "missed destructive command: {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn sentinel_waits_for_the_rest_of_a_streaming_path() {
+        let sentinel = StreamingSentinel::default();
+        let mut parser = IncrementalArgParser::new();
+        parser.feed(r#"{"command": "rm -rf /"#);
+        assert_eq!(parser.open_field(), Some("command"));
+        assert!(sentinel
+            .inspect_streaming("bash", parser.fields(), parser.open_field())
+            .is_none());
+        parser.feed(r#"tmp/t"}"#);
+        assert_eq!(parser.open_field(), None);
+        assert!(sentinel
+            .inspect_streaming("bash", parser.fields(), parser.open_field())
+            .is_none());
+
+        let mut parser = IncrementalArgParser::new();
+        parser.feed(r#"{"command": "rm -rf /"#);
+        assert!(sentinel
+            .inspect_streaming("bash", parser.fields(), parser.open_field())
+            .is_none());
+        parser.feed(r#""}"#);
+        assert!(sentinel
+            .inspect_streaming("bash", parser.fields(), parser.open_field())
+            .is_some());
     }
 
     #[test]
