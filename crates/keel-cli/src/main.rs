@@ -319,6 +319,7 @@ options:
   --socket <path>                  listen on Unix domain socket (e.g. ~/.keel/daemon.sock)
   --auth-token <token>             enforce bearer authentication token
   --json                           emit NDJSON events (text, tool_call, file_edit, ...)
+  --acp                            speak Agent Client Protocol (ACP JSON-RPC 2.0) over stdio
   --dry-run                        preview patch/edit without writing
   --yolo                           allow mutating tools (write/edit/patch/shell)
   --allow-protected               permit modifications to .git, .env, .ssh, .keel
@@ -1793,6 +1794,7 @@ fn main() -> anyhow::Result<()> {
         .unwrap_or(3);
     let dump_config = take_flag(&mut args, "--dump-config");
     let json_mode = take_flag(&mut args, "--json");
+    let acp_mode = take_flag(&mut args, "--acp");
     let auto_rollback = take_flag(&mut args, "--auto-rollback");
     let mcp_server_opts = take_all_opts(&mut args, "--mcp-server");
     let mut log_opt = take_opt(&mut args, "--log");
@@ -1861,7 +1863,8 @@ fn main() -> anyhow::Result<()> {
     if bench_mode {
         args.remove(0);
     }
-    let any_mode = daemon_mode || subagent_mode || speculate_mode || bench_mode || tui_mode;
+    let any_mode =
+        daemon_mode || subagent_mode || speculate_mode || bench_mode || tui_mode || acp_mode;
     if let Err(msg) = args::validate_remaining(&args).and_then(|()| {
         if any_mode || interactive || !literal_tail.is_empty() {
             Ok(())
@@ -2150,8 +2153,14 @@ fn main() -> anyhow::Result<()> {
         return Ok(());
     }
     let session = log_opt
+        .as_ref()
         .map(SessionLog::file)
         .unwrap_or_else(SessionLog::none);
+    let acp_state = if acp_mode {
+        Some(Arc::new(AcpState::new()))
+    } else {
+        None
+    };
     let approver: Arc<dyn Approver> = if yolo {
         Arc::new(AllowAll)
     } else if read_only {
@@ -2161,7 +2170,11 @@ fn main() -> anyhow::Result<()> {
             .or_else(|| std::env::var("KEEL_SAFETY_MODE").ok())
             .map(|s| ApprovalPolicy::from_str_lossy(&s))
             .unwrap_or(ApprovalPolicy::Standard);
-        Arc::new(InteractiveApprover::new(policy, json_mode))
+        if let Some(ref st) = acp_state {
+            Arc::new(AcpApprover::new(policy, st.clone()))
+        } else {
+            Arc::new(InteractiveApprover::new(policy, json_mode))
+        }
     };
 
     // Size compaction to the model's real window when a local server says it.
@@ -2172,7 +2185,9 @@ fn main() -> anyhow::Result<()> {
 
     // Everything is mounted as a plugin onto the kernel Context.
     let ctx = Context::new();
-    if json_mode {
+    if let Some(ref st) = acp_state {
+        ctx.mount(&AcpEventSink(st.clone()));
+    } else if json_mode {
         ctx.mount(&JsonPrinter);
         if !dump_config {
             println!(
@@ -2330,7 +2345,21 @@ fn main() -> anyhow::Result<()> {
             sys_text.push_str(&ws.extra_system_prompt);
         }
     }
-    let mut history = vec![Message::System { text: sys_text }];
+    let mut history = vec![Message::System {
+        text: sys_text.clone(),
+    }];
+
+    if let Some(st) = acp_state {
+        return run_acp_stdio(
+            &ctx,
+            &root,
+            &cancel,
+            st,
+            &sys_text,
+            log_opt.as_deref(),
+            steps_opt,
+        );
+    }
 
     if let Some(previous) = resumed_history {
         if !json_mode {
@@ -3268,6 +3297,410 @@ where
             );
         }
     }
+}
+
+struct AcpState {
+    stdout: std::sync::Mutex<()>,
+    session_id: std::sync::Mutex<String>,
+    pending_perms: std::sync::Mutex<
+        std::collections::HashMap<String, std::sync::mpsc::Sender<serde_json::Value>>,
+    >,
+    next_perm_id: std::sync::atomic::AtomicU64,
+}
+
+impl AcpState {
+    fn new() -> Self {
+        Self {
+            stdout: std::sync::Mutex::new(()),
+            session_id: std::sync::Mutex::new(String::new()),
+            pending_perms: std::sync::Mutex::new(std::collections::HashMap::new()),
+            next_perm_id: std::sync::atomic::AtomicU64::new(1),
+        }
+    }
+
+    fn send_json(&self, val: &serde_json::Value) {
+        let _guard = self.stdout.lock().unwrap_or_else(|e| e.into_inner());
+        let mut out = std::io::stdout().lock();
+        let _ = writeln!(out, "{val}");
+        let _ = out.flush();
+    }
+
+    fn emit_update(&self, update: serde_json::Value) {
+        let sid = self
+            .session_id
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if sid.is_empty() {
+            return;
+        }
+        self.send_json(&json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": { "sessionId": sid, "update": update }
+        }));
+    }
+
+    fn set_session(&self, sid: &str) {
+        *self.session_id.lock().unwrap_or_else(|e| e.into_inner()) = sid.to_string();
+    }
+}
+
+struct AcpEventSink(Arc<AcpState>);
+impl Plugin for AcpEventSink {
+    fn name(&self) -> &str {
+        "acp-event-sink"
+    }
+    fn apply(&self, s: &mut Scope) {
+        let st = self.0.clone();
+        s.on::<Chunk, _>(move |c| match c {
+            Chunk::Text(t) => st.emit_update(json!({
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": t }
+            })),
+            Chunk::Reasoning(t) => st.emit_update(json!({
+                "sessionUpdate": "agent_thought_chunk",
+                "content": { "type": "text", "text": t }
+            })),
+            Chunk::SentinelVeto { tool_name, reason } => st.emit_update(json!({
+                "sessionUpdate": "agent_thought_chunk",
+                "content": { "type": "text", "text": format!("[sentinel veto `{tool_name}`: {reason}]") }
+            })),
+            Chunk::ToolCallDelta { .. } => {}
+        });
+        let st = self.0.clone();
+        s.on::<ToolStart, _>(move |ts| {
+            st.emit_update(json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": ts.0.id,
+                "title": ts.0.name,
+                "status": "in_progress",
+                "rawInput": ts.0.args,
+            }));
+        });
+        let st = self.0.clone();
+        s.on::<ToolResult, _>(move |tr| {
+            st.emit_update(json!({
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": tr.0,
+                "status": "completed",
+                "rawOutput": tr.1,
+            }));
+        });
+        let st = self.0.clone();
+        s.on::<keel_agent::ToolDenied, _>(move |td| {
+            st.emit_update(json!({"sessionUpdate":"tool_call_update","toolCallId":td.0.id,"status":"failed","rawOutput":"denied"}));
+        });
+        let st = self.0.clone();
+        s.on::<keel_agent::FileEdit, _>(move |fe| {
+            st.emit_update(json!({"sessionUpdate":"tool_call_update","toolCallId":fe.tool_call_id.as_deref().unwrap_or(""),"status":"completed","content":[{"type":"diff","path":fe.path,"diff":fe.diff}]}));
+        });
+    }
+}
+
+struct AcpApprover {
+    policy: ApprovalPolicy,
+    state: Arc<AcpState>,
+    allowed_tools: std::sync::Mutex<std::collections::HashSet<String>>,
+}
+
+impl AcpApprover {
+    fn new(policy: ApprovalPolicy, state: Arc<AcpState>) -> Self {
+        Self {
+            policy,
+            state,
+            allowed_tools: std::sync::Mutex::new(std::collections::HashSet::new()),
+        }
+    }
+}
+
+impl Approver for AcpApprover {
+    fn decide(&self, call: &keel_agent::ToolCall, mutating: bool) -> keel_agent::Decision {
+        if !mutating {
+            return keel_agent::Decision::Allow;
+        }
+        match self.policy {
+            ApprovalPolicy::Yolo => return keel_agent::Decision::Allow,
+            ApprovalPolicy::ReadOnly => {
+                return keel_agent::Decision::Deny("read-only mode".into());
+            }
+            ApprovalPolicy::Standard if call.name != "shell" => {
+                return keel_agent::Decision::Allow;
+            }
+            ApprovalPolicy::Safe | ApprovalPolicy::Standard => {}
+        }
+        if self
+            .allowed_tools
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&call.name)
+        {
+            return keel_agent::Decision::Allow;
+        }
+
+        let id_num = self
+            .state
+            .next_perm_id
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let req_id = format!("perm-{id_num}");
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.state
+            .pending_perms
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(req_id.clone(), tx);
+
+        let sid = self
+            .state
+            .session_id
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let kind = match call.name.as_str() {
+            "write_file" | "edit_file" | "patch_file" => "edit",
+            "shell" => "execute",
+            _ => "other",
+        };
+        self.state.send_json(&json!({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "method": "session/request_permission",
+            "params": {
+                "sessionId": sid,
+                "toolCall": {
+                    "toolCallId": call.id,
+                    "title": call.name,
+                    "kind": kind,
+                    "rawInput": call.args,
+                },
+                "options": [
+                    { "optionId": "allow_once", "name": "Allow once", "kind": "allow_once" },
+                    { "optionId": "allow_always", "name": "Always allow (this run)", "kind": "allow_always" },
+                    { "optionId": "reject_once", "name": "Deny", "kind": "reject_once" }
+                ]
+            }
+        }));
+
+        let resp = match rx.recv() {
+            Ok(v) => v,
+            Err(_) => {
+                return keel_agent::Decision::Deny(
+                    "ACP client disconnected before approval".into(),
+                );
+            }
+        };
+        let outcome = &resp["result"]["outcome"];
+        let kind_str = outcome["outcome"].as_str().unwrap_or("");
+        if kind_str == "selected" {
+            match outcome["optionId"].as_str().unwrap_or("") {
+                "allow_once" => keel_agent::Decision::Allow,
+                "allow_always" => {
+                    self.allowed_tools
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(call.name.clone());
+                    keel_agent::Decision::Allow
+                }
+                _ => keel_agent::Decision::Deny("denied by ACP client".into()),
+            }
+        } else {
+            keel_agent::Decision::Deny("cancelled or denied by ACP client".into())
+        }
+    }
+}
+
+fn extract_acp_prompt_text(prompt: &serde_json::Value) -> String {
+    if let Some(s) = prompt.as_str() {
+        return s.to_string();
+    }
+    if let Some(arr) = prompt.as_array() {
+        let mut parts = Vec::new();
+        for item in arr {
+            if let Some(t) = item.get("text").and_then(|v| v.as_str()) {
+                parts.push(t);
+            }
+        }
+        return parts.join("\n");
+    }
+    String::new()
+}
+
+fn run_acp_stdio(
+    ctx: &Context,
+    root: &std::path::Path,
+    cancel: &keel_agent::CancelToken,
+    state: Arc<AcpState>,
+    sys_text: &str,
+    default_log: Option<&str>,
+    steps_opt: Option<usize>,
+) -> anyhow::Result<()> {
+    use std::io::BufRead;
+
+    let (req_tx, req_rx) = std::sync::mpsc::channel::<serde_json::Value>();
+    let reader_state = state.clone();
+    let reader_cancel = cancel.clone();
+    std::thread::spawn(move || {
+        let stdin = std::io::stdin();
+        for line in stdin.lock().lines() {
+            let Ok(line) = line else { break };
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let Ok(msg) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+                continue;
+            };
+            if let Some(method) = msg.get("method").and_then(|v| v.as_str()) {
+                if method == "session/cancel" {
+                    reader_cancel.cancel();
+                    continue;
+                }
+                if req_tx.send(msg).is_err() {
+                    break;
+                }
+            } else if let Some(id_val) = msg.get("id") {
+                let key = id_val
+                    .as_str()
+                    .map(String::from)
+                    .unwrap_or_else(|| id_val.to_string());
+                if let Some(tx) = reader_state
+                    .pending_perms
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&key)
+                {
+                    let _ = tx.send(msg);
+                }
+            }
+        }
+        reader_state
+            .pending_perms
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+    });
+
+    let mut sessions: std::collections::HashMap<String, Vec<Message>> =
+        std::collections::HashMap::new();
+    let mut seq: u64 = 0;
+
+    for req in req_rx {
+        let id = req.get("id").cloned();
+        let method = req.get("method").and_then(|v| v.as_str()).unwrap_or("");
+        let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
+
+        let reply = match method {
+            "initialize" => Ok(json!({
+                "protocolVersion": 1,
+                "agentInfo": {
+                    "name": "keel",
+                    "version": env!("CARGO_PKG_VERSION"),
+                },
+                "agentCapabilities": {
+                    "loadSession": true,
+                }
+            })),
+            "session/new" => {
+                seq += 1;
+                let ts = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis())
+                    .unwrap_or(0);
+                let sid = format!("acp_{ts}_{seq}");
+                state.set_session(&sid);
+                sessions.insert(
+                    sid.clone(),
+                    vec![Message::System {
+                        text: sys_text.to_string(),
+                    }],
+                );
+                let log_path = params
+                    .get("logPath")
+                    .and_then(|v| v.as_str())
+                    .map(String::from)
+                    .or_else(|| default_log.map(String::from))
+                    .unwrap_or_else(|| {
+                        let base = std::env::var("HOME")
+                            .map(|h| std::path::PathBuf::from(h).join(".keel/sessions"))
+                            .unwrap_or_else(|_| root.join(".keel/sessions"));
+                        base.join(format!("{sid}.jsonl"))
+                            .to_string_lossy()
+                            .into_owned()
+                    });
+                let _ = SessionLog::file(&log_path).append(
+                    "session_start",
+                    json!({"session_id": sid, "protocol": "acp"}),
+                );
+                Ok(json!({ "sessionId": sid }))
+            }
+            "session/load" => {
+                let sid = params
+                    .get("sessionId")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let log_path = params
+                    .get("logPath")
+                    .and_then(|v| v.as_str())
+                    .map(std::path::PathBuf::from)
+                    .or_else(|| default_log.map(std::path::PathBuf::from))
+                    .unwrap_or_else(|| {
+                        let base = std::env::var("HOME")
+                            .map(|h| std::path::PathBuf::from(h).join(".keel/sessions"))
+                            .unwrap_or_else(|_| root.join(".keel/sessions"));
+                        base.join(format!("{sid}.jsonl"))
+                    });
+                match SessionLog::read_history(&log_path) {
+                    Ok(prev) => {
+                        let mut hist = vec![Message::System {
+                            text: sys_text.to_string(),
+                        }];
+                        hist.extend(prev);
+                        state.set_session(&sid);
+                        sessions.insert(sid.clone(), hist);
+                        Ok(json!({ "sessionId": sid }))
+                    }
+                    Err(e) => Err((-32000, format!("failed to load session {sid}: {e:#}"))),
+                }
+            }
+            "session/prompt" => {
+                let sid = params
+                    .get("sessionId")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let text = extract_acp_prompt_text(&params["prompt"]);
+                if let Some(history) = sessions.get_mut(&sid) {
+                    state.set_session(&sid);
+                    cancel.reset();
+                    match Agent::run_from_context(ctx, history, &text, steps_opt.unwrap_or(16)) {
+                        Ok(_) => Ok(json!({ "stopReason": "end_turn" })),
+                        Err(e) if cancel.is_cancelled() => {
+                            let _ = e;
+                            Ok(json!({ "stopReason": "cancelled" }))
+                        }
+                        Err(e) => Err((-32000, format!("{e:#}"))),
+                    }
+                } else {
+                    Err((-32602, format!("unknown sessionId: {sid}")))
+                }
+            }
+            other => Err((-32601, format!("method not found: {other}"))),
+        };
+
+        if let Some(req_id) = id {
+            let msg = match reply {
+                Ok(result) => json!({ "jsonrpc": "2.0", "id": req_id, "result": result }),
+                Err((code, message)) => json!({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": { "code": code, "message": message }
+                }),
+            };
+            state.send_json(&msg);
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

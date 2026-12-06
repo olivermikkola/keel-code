@@ -151,3 +151,146 @@ fn native_json_approval_blocks_execution_and_honors_allow_and_deny() {
     check_decision(false);
     check_decision(true);
 }
+
+#[test]
+fn acp_stdio_session_streams_updates_and_honors_permissions() {
+    let root = std::env::temp_dir().join(format!("keel-acp-stdio-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = std::thread::spawn(move || {
+        for round in 0..2 {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(10)))
+                .unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut length = 0;
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                if line == "\r\n" {
+                    break;
+                }
+                if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    length = value.trim().parse::<usize>().unwrap();
+                }
+            }
+            let mut body = vec![0; length];
+            reader.read_exact(&mut body).unwrap();
+            let delta = if round == 0 {
+                json!({"tool_calls":[{"index":0,"id":"call-acp-1","function":{"name":"shell","arguments":"{\"command\":\"printf acp-ok > acp-marker.txt\"}"}}]})
+            } else {
+                json!({"content":"ACP done."})
+            };
+            let body = format!(
+                "data: {}\n\ndata: [DONE]\n\n",
+                json!({"choices":[{"delta":delta}]})
+            );
+            write!(stream,"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();
+            stream.flush().unwrap();
+        }
+    });
+
+    let log_path = root.join("acp-session.jsonl");
+    let child = Command::new(env!("CARGO_BIN_EXE_keel"))
+        .args(["--acp", "--safety-mode", "standard", "--root"])
+        .arg(&root)
+        .arg("--log")
+        .arg(&log_path)
+        .args([
+            "--model",
+            "acp-test",
+            "--api-key",
+            "test-only-placeholder",
+            "--base-url",
+            &format!("http://{address}/v1"),
+        ])
+        .env("KEEL_MAX_CONTEXT_TOKENS", "16384")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut child = ChildGuard(child);
+    let mut stdin = child.0.stdin.take().unwrap();
+    let stdout = child.0.stdout.take().unwrap();
+    let (tx, rx) = mpsc::channel();
+    let output_reader = std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines() {
+            if tx.send(line.unwrap()).is_err() {
+                break;
+            }
+        }
+    });
+
+    writeln!(
+        stdin,
+        "{}",
+        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1}})
+    )
+    .unwrap();
+    let init: Value =
+        serde_json::from_str(&rx.recv_timeout(Duration::from_secs(10)).unwrap()).unwrap();
+    assert_eq!(init["id"], 1);
+    assert_eq!(init["result"]["agentInfo"]["name"], "keel");
+
+    writeln!(
+        stdin,
+        "{}",
+        json!({"jsonrpc":"2.0","id":2,"method":"session/new","params":{}})
+    )
+    .unwrap();
+    let new_sess: Value =
+        serde_json::from_str(&rx.recv_timeout(Duration::from_secs(10)).unwrap()).unwrap();
+    let sid = new_sess["result"]["sessionId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(sid.starts_with("acp_"));
+
+    writeln!(
+        stdin,
+        "{}",
+        json!({"jsonrpc":"2.0","id":3,"method":"session/prompt","params":{"sessionId":sid,"prompt":[{"type":"text","text":"Run the test command"}]}})
+    )
+    .unwrap();
+
+    let mut updates = Vec::new();
+    let mut perm_handled = false;
+    loop {
+        let msg: Value =
+            serde_json::from_str(&rx.recv_timeout(Duration::from_secs(15)).unwrap()).unwrap();
+        if msg["method"] == "session/request_permission" {
+            assert!(!root.join("acp-marker.txt").exists());
+            let perm_id = msg["id"].clone();
+            writeln!(
+                stdin,
+                "{}",
+                json!({"jsonrpc":"2.0","id":perm_id,"result":{"outcome":{"outcome":"selected","optionId":"allow_once"}}})
+            )
+            .unwrap();
+            perm_handled = true;
+        } else if msg["method"] == "session/update" {
+            updates.push(msg);
+        } else if msg["id"] == 3 {
+            assert_eq!(msg["result"]["stopReason"], "end_turn");
+            break;
+        }
+    }
+    drop(stdin);
+    let status = child.0.wait().unwrap();
+    output_reader.join().unwrap();
+    assert!(status.success());
+    assert!(perm_handled, "ACP permission request was not sent");
+    assert!(root.join("acp-marker.txt").exists());
+    assert!(updates
+        .iter()
+        .any(|u| u["params"]["update"]["sessionUpdate"] == "agent_message_chunk"));
+    assert!(
+        log_path.exists(),
+        "fallback JSONL session log was not written"
+    );
+    server.join().unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+}
