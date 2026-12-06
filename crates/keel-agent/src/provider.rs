@@ -34,6 +34,10 @@ pub struct OpenAiCompat {
     pub enable_thinking: Option<bool>,
     pub sentinel: Option<std::sync::Arc<crate::interceptor::StreamingSentinel>>,
     pub prewarm: Option<std::sync::Arc<crate::interceptor::PrewarmEngine>>,
+    /// The run's cancel token. Checked after every streamed line, so a cancel
+    /// (ACP `session/cancel`, Ctrl-C) stops reading at once and dropping the
+    /// response closes the connection, which stops the server generating.
+    pub cancel: Option<crate::CancelToken>,
 }
 
 impl OpenAiCompat {
@@ -45,6 +49,7 @@ impl OpenAiCompat {
             enable_thinking: None,
             sentinel: None,
             prewarm: None,
+            cancel: None,
         }
     }
 
@@ -617,6 +622,13 @@ impl Llm for OpenAiCompat {
                 anyhow::bail!("SSE stream line exceeds maximum allowable size (16MB)");
             }
             let trimmed = line.trim_end_matches(['\r', '\n']);
+            if self
+                .cancel
+                .as_ref()
+                .is_some_and(crate::CancelToken::is_cancelled)
+            {
+                anyhow::bail!("turn cancelled by client");
+            }
             for c in acc.feed(trimmed)? {
                 if let Chunk::SentinelVeto {
                     ref tool_name,
@@ -677,6 +689,58 @@ mod tests {
         };
         assert_eq!(text, "Hello");
         assert_eq!(tool_calls[0].args["path"], "a.rs");
+    }
+
+    /// A cancel mid-answer stops reading the stream at once instead of
+    /// waiting for the model to finish (ACP `session/cancel`, Ctrl-C).
+    #[test]
+    fn streaming_stops_reading_as_soon_as_the_run_is_cancelled() {
+        use std::io::{Read as _, Write as _};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0u8; 8192];
+            let _ = stream.read(&mut request);
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n")
+                .unwrap();
+            // 200 tokens, 20 ms apart: about 4 s if read to the end.
+            for _ in 0..200 {
+                let line = format!(
+                    "data: {}\n\n",
+                    json!({"choices":[{"delta":{"content":"word "}}]})
+                );
+                if stream.write_all(line.as_bytes()).is_err() {
+                    return; // Client hung up: what a cancel should cause.
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        });
+        let cancel = crate::CancelToken::new();
+        let llm = OpenAiCompat {
+            base_url: format!("http://{address}/v1"),
+            api_key: None,
+            model: "m".into(),
+            enable_thinking: None,
+            sentinel: None,
+            prewarm: None,
+            cancel: Some(cancel.clone()),
+        };
+        let started = std::time::Instant::now();
+        let mut seen = 0;
+        let result =
+            llm.complete_streaming(&[Message::User { text: "hi".into() }], &[], &mut |_| {
+                seen += 1;
+                if seen == 5 {
+                    cancel.cancel();
+                }
+            });
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains("cancelled"), "{error}");
+        assert!(seen <= 6, "kept streaming after cancel: {seen} chunks");
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+        server.join().unwrap();
     }
 
     #[test]

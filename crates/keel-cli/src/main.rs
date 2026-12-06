@@ -2009,6 +2009,7 @@ fn main() -> anyhow::Result<()> {
 
     let streaming_sentinel = Arc::new(StreamingSentinel::default());
     let prewarm_engine = Arc::new(PrewarmEngine::new(root.clone()));
+    let cancel = keel_agent::CancelToken::new();
 
     let primary_llm: Arc<dyn Llm> = Arc::new(OpenAiCompat {
         base_url: base_url.clone(),
@@ -2017,6 +2018,7 @@ fn main() -> anyhow::Result<()> {
         enable_thinking: std::env::var("KEEL_THINKING").ok().map(|v| v != "0"),
         sentinel: Some(streaming_sentinel.clone()),
         prewarm: (!bench_mode).then_some(prewarm_engine.clone()),
+        cancel: Some(cancel.clone()),
     });
     let llm: Arc<dyn Llm> = if let Some(frontier_model) = cascade_model_opt {
         let frontier: Arc<dyn Llm> = Arc::new(OpenAiCompat {
@@ -2027,6 +2029,7 @@ fn main() -> anyhow::Result<()> {
             enable_thinking: Some(true),
             sentinel: Some(streaming_sentinel.clone()),
             prewarm: (!bench_mode).then_some(prewarm_engine.clone()),
+            cancel: Some(cancel.clone()),
         });
         Arc::new(CascadeProvider::new(primary_llm, frontier, 2))
     } else {
@@ -2213,7 +2216,6 @@ fn main() -> anyhow::Result<()> {
         ctx.mount(&Printer);
         ctx.mount(&TurnSummaryPrinter);
     }
-    let cancel = keel_agent::CancelToken::new();
     keel_agent::interrupt::install_sigint_cancel(&cancel);
     let _p_cancel = ctx.mount(&keel_agent::CancelTokenPlugin(cancel.clone()));
     let _p_llm = ctx.mount(&LlmPlugin(llm));
