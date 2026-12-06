@@ -51,6 +51,7 @@ pub const VALUE_OPTS: &[&str] = &[
     "--auth-token",
     "--role",
     "--steps",
+    "--profile",
 ];
 
 /// Top-level subcommands (used to catch single-word typos of them).
