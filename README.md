@@ -188,8 +188,9 @@ whose Code mode is this CLI.**
 | --- | --- |
 | **Keel Code** (this repo) | CLI + TUI coding-agent harness (`keel`) for small local models |
 | [Keel Desktop](https://github.com/olivermikkola/keel-desktop) | Everyday local-AI app for macOS/Linux/Windows: Chat, Work, Images, and Code powered by Keel Code |
-| [Keel Mobile](https://moesystems.com/keel-mobile/) | Standalone on-device iPhone agent — the model runs on the phone |
+| [Keel Mobile](https://moesystems.com/keel/mobile/) | Standalone on-device iPhone agent — the model runs on the phone |
 | [Keel Mobile for Android](https://github.com/olivermikkola/keel-mobile-android) | On-device Android agent, source-build pre-alpha |
+| [Keel Web](https://moesystems.com/keel/web/) | Browser-local WebGPU AI agent — runs in your browser with no install |
 | [Keel Console](https://github.com/olivermikkola/keel-xbox) | Living-room app for Xbox / TV |
 | [Keel Arena](https://github.com/olivermikkola/keel-arena) | Public benchmarks and scorecards — the proof layer |
 
