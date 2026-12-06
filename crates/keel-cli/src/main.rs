@@ -345,7 +345,8 @@ options:
   --root <dir>                     workspace root directory
   --log <file>                     session JSONL log path
   --resume <file>                  resume session from previous JSONL log
-  --dump-config                    display composed kernel plugin tree"#
+  --dump-config                    display composed kernel plugin tree
+  --profile <name>                 plugin profile (minimal, standard, full; or KEEL_PROFILE / config.json)"#
     );
 }
 
@@ -1843,6 +1844,18 @@ fn main() -> anyhow::Result<()> {
         take_opt(&mut args, "--auth-token").or_else(|| std::env::var("KEEL_DAEMON_TOKEN").ok());
     let role_opt = take_opt(&mut args, "--role");
     let steps_opt: Option<usize> = take_opt(&mut args, "--steps").and_then(|s| s.parse().ok());
+    let profile_opt = take_opt(&mut args, "--profile")
+        .or_else(|| env_non_empty("KEEL_PROFILE"))
+        .or(cfg.profile);
+    let plugin_profile = PluginProfile::resolve(profile_opt.as_deref(), cfg.plugins.as_deref())
+        .inspect_err(|error| {
+            if json_mode {
+                println!(
+                    "{}",
+                    json!({"type":"done","status":"error","error":format!("{error:#}")})
+                );
+            }
+        })?;
     let tui_mode = args.first().map(String::as_str) == Some("tui");
     if tui_mode {
         args.remove(0);
@@ -2245,28 +2258,40 @@ fn main() -> anyhow::Result<()> {
         AdaptiveCompactor::with_default_summarizer(budget),
     ));
     let _p_ws = ctx.mount(&WorkspaceContextPlugin { root: root.clone() });
-    let _p_plan = ctx.mount(&PlanPlugin {
-        root: root.clone(),
-        verify_command: verify_cmd.clone(),
+    let _p_plan = (plugin_profile.has("plan") || verify_cmd.is_some()).then(|| {
+        ctx.mount(&PlanPlugin {
+            root: root.clone(),
+            verify_command: verify_cmd.clone(),
+        })
     });
-    let _p_subagent = ctx.mount(&SubagentPlugin {
-        root: root.clone(),
-        landlock_enabled: !no_sandbox,
+    let _p_subagent = plugin_profile.has("subagent").then(|| {
+        ctx.mount(&SubagentPlugin {
+            root: root.clone(),
+            landlock_enabled: !no_sandbox,
+        })
     });
-    let _p_speculate = ctx.mount(&SpeculatePlugin {
-        root: root.clone(),
-        landlock_enabled: !no_sandbox,
+    let _p_speculate = plugin_profile.has("speculate").then(|| {
+        ctx.mount(&SpeculatePlugin {
+            root: root.clone(),
+            landlock_enabled: !no_sandbox,
+        })
     });
-    let _p_ckpt = ctx.mount(&CheckpointPlugin {
-        root: root.clone(),
-        auto_checkpoint: true,
-        auto_rollback,
+    let _p_ckpt = (plugin_profile.has("checkpoint") || auto_rollback).then(|| {
+        ctx.mount(&CheckpointPlugin {
+            root: root.clone(),
+            auto_checkpoint: true,
+            auto_rollback,
+        })
     });
-    let _p_epistemic = ctx.mount(&EpistemicMemoryPlugin { root: root.clone() });
-    let _p_lsp = ctx.mount(&LspPlugin {
-        root: root.clone(),
-        extra_servers: std::collections::HashMap::new(),
-        auto_post_edit_check: !shadow_vfs,
+    let _p_epistemic = plugin_profile
+        .has("epistemic")
+        .then(|| ctx.mount(&EpistemicMemoryPlugin { root: root.clone() }));
+    let _p_lsp = plugin_profile.has("lsp").then(|| {
+        ctx.mount(&LspPlugin {
+            root: root.clone(),
+            extra_servers: std::collections::HashMap::new(),
+            auto_post_edit_check: !shadow_vfs,
+        })
     });
     let _p_diff_printer = if show_diff && !json_mode {
         ctx.service::<Arc<TransactionalVfs>>()
@@ -2274,37 +2299,53 @@ fn main() -> anyhow::Result<()> {
     } else {
         None
     };
-    let _p_oracle = ctx.mount(&keel_agent::OraclePlugin {
-        root: root.clone(),
-        test_command: verify_cmd.clone(),
-        mode: sentinel_opt
-            .as_deref()
-            .map(keel_agent::SentinelMode::from_str_lossy)
-            .unwrap_or(keel_agent::SentinelMode::Warn),
-        auto_baseline: sentinel_opt.is_some(),
+    let _p_oracle = (plugin_profile.has("oracle") || sentinel_opt.is_some()).then(|| {
+        ctx.mount(&keel_agent::OraclePlugin {
+            root: root.clone(),
+            test_command: verify_cmd.clone(),
+            mode: sentinel_opt
+                .as_deref()
+                .map(keel_agent::SentinelMode::from_str_lossy)
+                .unwrap_or(keel_agent::SentinelMode::Warn),
+            auto_baseline: sentinel_opt.is_some(),
+        })
     });
-    let _p_symbols = ctx.mount(&keel_agent::SymbolPlugin { root: root.clone() });
-    let _p_repomap = ctx.mount(&RepoMapPlugin::new(root.clone()));
-    let _p_tree = ctx.mount(&keel_agent::TreePlugin { root: root.clone() });
+    let _p_symbols = plugin_profile
+        .has("symbols")
+        .then(|| ctx.mount(&keel_agent::SymbolPlugin { root: root.clone() }));
+    let _p_repomap = plugin_profile
+        .has("repomap")
+        .then(|| ctx.mount(&RepoMapPlugin::new(root.clone())));
+    let _p_tree = plugin_profile
+        .has("tree")
+        .then(|| ctx.mount(&keel_agent::TreePlugin { root: root.clone() }));
     let _p_sentinel = ctx.mount(&SentinelPlugin(streaming_sentinel.clone()));
-    let _p_prewarm = ctx.mount(&PrewarmPlugin(prewarm_engine.clone()));
-    let _p_replay = ctx.mount(&ReplayEnginePlugin(Arc::new(ReplayEngine::new(
-        root.clone(),
-    ))));
-    let rec_dir = root.join(".keel").join("recordings");
-    let rec_ts = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis())
-        .unwrap_or(0);
-    let _p_recorder = FlightRecorder::create(
-        &rec_dir,
-        &format!("session-{rec_ts}"),
-        root.clone(),
-        "keel",
-        None,
-    )
-    .ok()
-    .map(|r| ctx.mount(&FlightRecorderPlugin(Arc::new(r))));
+    let _p_prewarm = plugin_profile
+        .has("prewarm")
+        .then(|| ctx.mount(&PrewarmPlugin(prewarm_engine.clone())));
+    let _p_replay = plugin_profile.has("replay").then(|| {
+        ctx.mount(&ReplayEnginePlugin(Arc::new(ReplayEngine::new(
+            root.clone(),
+        ))))
+    });
+    let _p_recorder = if plugin_profile.has("recorder") {
+        let rec_dir = root.join(".keel").join("recordings");
+        let rec_ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        FlightRecorder::create(
+            &rec_dir,
+            &format!("session-{rec_ts}"),
+            root.clone(),
+            "keel",
+            None,
+        )
+        .ok()
+        .map(|r| ctx.mount(&FlightRecorderPlugin(Arc::new(r))))
+    } else {
+        None
+    };
 
     let mut extra_servers = std::collections::HashMap::new();
     for spec in mcp_server_opts {
@@ -2322,13 +2363,19 @@ fn main() -> anyhow::Result<()> {
             }
         }
     }
-    let _p_mcp = ctx.mount(&McpPlugin {
-        root: root.clone(),
-        extra_servers,
+    let _p_mcp = (plugin_profile.has("mcp") || !extra_servers.is_empty()).then(|| {
+        ctx.mount(&McpPlugin {
+            root: root.clone(),
+            extra_servers,
+        })
     });
 
     if dump_config {
-        println!("# keel composed plugin tree (root: {})", root.display());
+        println!(
+            "# keel composed plugin tree (profile: {}, root: {})",
+            plugin_profile.name,
+            root.display()
+        );
         for (i, name) in ctx.mounted_plugins().iter().enumerate() {
             println!("{}. {}", i + 1, name);
         }
@@ -2908,6 +2955,72 @@ fn take_all_opts(a: &mut Vec<String>, f: &str) -> Vec<String> {
     out
 }
 
+const OPTIONAL_PLUGINS: &[&str] = &[
+    "plan",
+    "subagent",
+    "speculate",
+    "checkpoint",
+    "epistemic",
+    "lsp",
+    "oracle",
+    "symbols",
+    "repomap",
+    "tree",
+    "prewarm",
+    "replay",
+    "recorder",
+    "mcp",
+];
+
+#[derive(Debug, PartialEq, Eq)]
+struct PluginProfile {
+    name: String,
+    enabled: std::collections::BTreeSet<String>,
+}
+
+impl PluginProfile {
+    fn resolve(
+        profile_opt: Option<&str>,
+        custom_plugins: Option<&[String]>,
+    ) -> anyhow::Result<Self> {
+        if let Some(list) = custom_plugins {
+            if profile_opt.is_none() {
+                let mut enabled = std::collections::BTreeSet::new();
+                for item in list {
+                    let key = item.trim().to_ascii_lowercase();
+                    anyhow::ensure!(
+                        OPTIONAL_PLUGINS.contains(&key.as_str()),
+                        "unknown plugin `{item}` in config (known: {})",
+                        OPTIONAL_PLUGINS.join(", ")
+                    );
+                    enabled.insert(key);
+                }
+                return Ok(Self {
+                    name: "custom".into(),
+                    enabled,
+                });
+            }
+        }
+        let name = profile_opt.unwrap_or("full").trim().to_ascii_lowercase();
+        let items: &[&str] = match name.as_str() {
+            "minimal" => &[],
+            "standard" => &["plan", "checkpoint", "lsp", "symbols", "repomap", "mcp"],
+            "full" => OPTIONAL_PLUGINS,
+            other => anyhow::bail!(
+                "unknown plugin profile `{other}` (expected: minimal, standard, full)"
+            ),
+        };
+        Ok(Self {
+            name,
+            enabled: items.iter().map(|s| (*s).to_string()).collect(),
+        })
+    }
+
+    fn has(&self, plugin: &str) -> bool {
+        self.enabled.contains(plugin)
+    }
+}
+
 #[derive(Default, Debug, PartialEq, Eq)]
 struct CliConfig {
     base_url: Option<String>,
@@ -2917,6 +3030,10 @@ struct CliConfig {
     local_model: Option<String>,
     /// llama-server binary for `local_model` (default: Keel Desktop's, then PATH).
     llama_server: Option<String>,
+    /// Named plugin profile (`minimal`, `standard`, `full`).
+    profile: Option<String>,
+    /// Explicit list of optional plugins to mount when `profile` is unset.
+    plugins: Option<Vec<String>>,
 }
 
 fn load_cli_config_from(path: &std::path::Path) -> anyhow::Result<CliConfig> {
@@ -2941,12 +3058,31 @@ fn load_cli_config_from(path: &std::path::Path) -> anyhow::Result<CliConfig> {
             .filter(|s| !s.is_empty())
             .map(String::from)
     };
+    let plugins = match val.get("plugins") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::Array(arr)) => {
+            let mut out = Vec::with_capacity(arr.len());
+            for item in arr {
+                let s = item.as_str().ok_or_else(|| {
+                    anyhow::anyhow!("`plugins` entries in {} must be strings", path.display())
+                })?;
+                out.push(s.trim().to_string());
+            }
+            Some(out)
+        }
+        Some(_) => anyhow::bail!(
+            "`plugins` in {} must be a JSON array of strings",
+            path.display()
+        ),
+    };
     Ok(CliConfig {
         base_url: non_empty("base_url"),
         model: non_empty("model"),
         api_key: non_empty("api_key"),
         local_model: non_empty("local_model"),
         llama_server: non_empty("llama_server"),
+        profile: non_empty("profile"),
+        plugins,
     })
 }
 
@@ -3801,5 +3937,54 @@ mod tests {
             res,
             ("deepseek-chat".into(), "https://api.deepseek.com".into())
         );
+    }
+
+    #[test]
+    fn plugin_profile_resolves_builtin_and_custom_lists() {
+        use super::PluginProfile;
+        let minimal = PluginProfile::resolve(Some("minimal"), None).unwrap();
+        assert_eq!(minimal.name, "minimal");
+        assert!(!minimal.has("plan"));
+        assert!(!minimal.has("epistemic"));
+
+        let standard = PluginProfile::resolve(Some("standard"), None).unwrap();
+        assert!(standard.has("plan"));
+        assert!(standard.has("lsp"));
+        assert!(!standard.has("speculate"));
+        assert!(!standard.has("epistemic"));
+
+        let full = PluginProfile::resolve(None, None).unwrap();
+        assert_eq!(full.name, "full");
+        assert!(full.has("epistemic"));
+        assert!(full.has("mcp"));
+
+        let custom =
+            PluginProfile::resolve(None, Some(&["plan".into(), "checkpoint".into()])).unwrap();
+        assert_eq!(custom.name, "custom");
+        assert!(custom.has("plan"));
+        assert!(custom.has("checkpoint"));
+        assert!(!custom.has("lsp"));
+
+        assert!(PluginProfile::resolve(Some("bogus"), None).is_err());
+        assert!(PluginProfile::resolve(None, Some(&["not_a_plugin".into()])).is_err());
+    }
+
+    #[test]
+    fn cli_config_reads_profile_and_plugins() {
+        let dir = std::env::temp_dir().join(format!("keel_prof_cfg_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("config.json");
+        std::fs::write(
+            &path,
+            r#"{"profile":"minimal","plugins":["plan","checkpoint"]}"#,
+        )
+        .unwrap();
+        let cfg = load_cli_config_from(&path).unwrap();
+        assert_eq!(cfg.profile.as_deref(), Some("minimal"));
+        assert_eq!(
+            cfg.plugins,
+            Some(vec!["plan".to_string(), "checkpoint".to_string()])
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
