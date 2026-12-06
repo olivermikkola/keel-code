@@ -566,12 +566,28 @@ impl AdaptiveCompactor {
         if !self.should_compact(history) {
             return None;
         }
-        self.force_compact(history)
+        self.compact_with_keep(history, self.budget.keep_recent_turns)
     }
 
     /// Compacts even when the estimate says it is not needed: the server has
     /// just said the request is too big, so the estimate was wrong.
+    /// Falls back to keeping a single recent turn/step if the configured
+    /// `keep_recent_turns` leaves nothing to compact.
     pub fn force_compact(&self, history: &mut Vec<Message>) -> Option<CompactionReport> {
+        if let Some(report) = self.compact_with_keep(history, self.budget.keep_recent_turns) {
+            return Some(report);
+        }
+        if self.budget.keep_recent_turns > 1 {
+            return self.compact_with_keep(history, 1);
+        }
+        None
+    }
+
+    fn compact_with_keep(
+        &self,
+        history: &mut Vec<Message>,
+        keep_recent_turns: usize,
+    ) -> Option<CompactionReport> {
         let before_tokens = self.estimate_history_tokens(history);
 
         // 1. Identify Head boundary (System messages + first User prompt)
@@ -598,7 +614,7 @@ impl AdaptiveCompactor {
         for i in (head_end..history.len()).rev() {
             if matches!(history[i], Message::User { .. }) {
                 user_turns_seen += 1;
-                if user_turns_seen >= self.budget.keep_recent_turns {
+                if user_turns_seen >= keep_recent_turns {
                     tail_start = i;
                     break;
                 }
@@ -607,17 +623,22 @@ impl AdaptiveCompactor {
 
         // Fallback: if not enough User messages (e.g. autonomous agent running multi-step loops),
         // keep the most recent `keep_recent_turns` Assistant steps.
-        if user_turns_seen < self.budget.keep_recent_turns {
+        if user_turns_seen < keep_recent_turns {
             let mut assistant_steps_seen = 0;
             for i in (head_end..history.len()).rev() {
                 if matches!(history[i], Message::Assistant { .. }) {
                     assistant_steps_seen += 1;
-                    if assistant_steps_seen >= self.budget.keep_recent_turns {
+                    if assistant_steps_seen >= keep_recent_turns {
                         tail_start = i;
                         break;
                     }
                 }
             }
+        }
+
+        // If we did not find enough recent turns/steps to form a tail, nothing can be compacted at this keep count.
+        if tail_start >= history.len() {
+            return None;
         }
 
         // Critical safety invariant: Snap tail_start so we NEVER split an Assistant from its Tool responses!
@@ -988,5 +1009,59 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn force_compact_falls_back_to_single_recent_turn_on_short_history() {
+        let budget = ContextBudget::builder()
+            .max_context_tokens(8192)
+            .keep_recent_turns(3)
+            .build();
+        let compactor = AdaptiveCompactor::with_default_summarizer(budget);
+
+        let mut history = vec![
+            Message::System { text: "sys".into() },
+            Message::User {
+                text: "root task".into(),
+            },
+            Message::Assistant {
+                text: "step 1".into(),
+                tool_calls: vec![ToolCall {
+                    id: "c1".into(),
+                    name: "read_file".into(),
+                    args: serde_json::json!({"path": "big.txt"}),
+                }],
+            },
+            Message::Tool {
+                id: "c1".into(),
+                content: "x".repeat(4000),
+            },
+            Message::Assistant {
+                text: "step 2".into(),
+                tool_calls: vec![ToolCall {
+                    id: "c2".into(),
+                    name: "read_file".into(),
+                    args: serde_json::json!({"path": "next.txt"}),
+                }],
+            },
+            Message::Tool {
+                id: "c2".into(),
+                content: "small".into(),
+            },
+        ];
+
+        // Normal keep_recent_turns(3) cannot compact 2 assistant steps,
+        // but emergency force_compact falls back to keeping 1 step.
+        let rep = compactor
+            .force_compact(&mut history)
+            .expect("emergency compaction should reclaim step 1");
+        assert_eq!(rep.compacted_messages_count, 2);
+        assert!(rep.after_tokens < rep.before_tokens);
+        assert!(history
+            .iter()
+            .any(|m| matches!(m, Message::Tool { id, .. } if id == "c2")));
+        assert!(!history
+            .iter()
+            .any(|m| matches!(m, Message::Tool { id, .. } if id == "c1")));
     }
 }

@@ -893,10 +893,13 @@ impl Agent<'_> {
 
         let cancel_token = self.ctx.service::<CancelToken>();
         const MAX_CONSECUTIVE_STREAMING_VETOES: usize = 3;
+        const MAX_CONSECUTIVE_EMPTY_REPLIES: usize = 2;
         let mut consecutive_streaming_vetoes: usize = 0;
+        let mut consecutive_empty_replies: usize = 0;
         for step in 0..self.max_steps {
             let step_start_instant = std::time::Instant::now();
             if cancel_token.as_ref().is_some_and(|c| c.is_cancelled()) {
+                self.rollback_if_enabled(&policy, pre_turn_ckpt.as_ref().map(|c| c.id.as_str()));
                 anyhow::bail!("turn cancelled by client");
             }
             self.ctx.emit(&StepStart(step));
@@ -942,6 +945,10 @@ impl Agent<'_> {
                     {
                         consecutive_streaming_vetoes += 1;
                         if consecutive_streaming_vetoes >= MAX_CONSECUTIVE_STREAMING_VETOES {
+                            self.rollback_if_enabled(
+                                &policy,
+                                pre_turn_ckpt.as_ref().map(|c| c.id.as_str()),
+                            );
                             return Err(error);
                         }
                         let feedback = format!(
@@ -953,10 +960,15 @@ impl Agent<'_> {
                         history.push(Message::User { text: feedback });
                         continue;
                     }
+                    self.rollback_if_enabled(
+                        &policy,
+                        pre_turn_ckpt.as_ref().map(|c| c.id.as_str()),
+                    );
                     return Err(error);
                 }
             };
             if cancel_token.as_ref().is_some_and(|c| c.is_cancelled()) {
+                self.rollback_if_enabled(&policy, pre_turn_ckpt.as_ref().map(|c| c.id.as_str()));
                 anyhow::bail!("turn cancelled by client");
             }
             if let Message::Assistant {
@@ -981,6 +993,27 @@ impl Agent<'_> {
                 anyhow::bail!("provider returned a non-assistant message");
             };
             if tool_calls.is_empty() {
+                if text.trim().is_empty() {
+                    consecutive_empty_replies += 1;
+                    if consecutive_empty_replies > MAX_CONSECUTIVE_EMPTY_REPLIES {
+                        self.rollback_if_enabled(
+                            &policy,
+                            pre_turn_ckpt.as_ref().map(|c| c.id.as_str()),
+                        );
+                        anyhow::bail!(
+                            "model returned {} consecutive empty replies without a final answer or tool call",
+                            consecutive_empty_replies
+                        );
+                    }
+                    let feedback = "[empty reply] Your last response contained no visible answer or tool call. Either call the next tool or provide your final answer.";
+                    self.log
+                        .append("user", serde_json::json!({ "text": feedback }))?;
+                    history.push(Message::User {
+                        text: feedback.to_string(),
+                    });
+                    continue;
+                }
+                consecutive_empty_replies = 0;
                 if let Some(gate) = self.ctx.service::<plan::VerificationGate>() {
                     if let Err(err) = gate.verify() {
                         let cmd_str = gate.command.as_deref().unwrap_or("verification");
@@ -1095,8 +1128,27 @@ impl Agent<'_> {
                 self.ctx.emit(&TurnEnd(text.clone()));
                 return Ok(text);
             }
+            consecutive_empty_replies = 0;
             let mut step_results = Vec::new();
-            for call in &tool_calls {
+            for (idx, call) in tool_calls.iter().enumerate() {
+                if cancel_token.as_ref().is_some_and(|c| c.is_cancelled()) {
+                    for remaining in &tool_calls[idx..] {
+                        let cancelled = "cancelled by client".to_string();
+                        self.log.append(
+                            "tool",
+                            serde_json::json!({"id": remaining.id, "content": cancelled}),
+                        )?;
+                        history.push(Message::Tool {
+                            id: remaining.id.clone(),
+                            content: cancelled,
+                        });
+                    }
+                    self.rollback_if_enabled(
+                        &policy,
+                        pre_turn_ckpt.as_ref().map(|c| c.id.as_str()),
+                    );
+                    anyhow::bail!("turn cancelled by client");
+                }
                 turn_tool_calls_count += 1;
                 if matches!(
                     call.name.as_str(),
@@ -1105,9 +1157,6 @@ impl Agent<'_> {
                     if let Some(p) = call.args.get("path").and_then(|v| v.as_str()) {
                         turn_touched_files.insert(p.to_string());
                     }
-                }
-                if cancel_token.as_ref().is_some_and(|c| c.is_cancelled()) {
-                    anyhow::bail!("turn cancelled by client");
                 }
                 self.ctx.emit(&ToolStart(call.clone()));
                 let mut out = self.execute(call);
@@ -1168,20 +1217,29 @@ impl Agent<'_> {
                 timestamp_ms: now_ms,
             });
         }
-        if policy.auto_rollback {
-            if let Some(vfs_svc) = self.ctx.service::<Arc<vfs::TransactionalVfs>>() {
-                let _ = vfs_svc.rollback();
-            }
-            if let Some(ckpt) = &pre_turn_ckpt {
-                if let Some(mgr) = self.ctx.service::<checkpoint::CheckpointManager>() {
-                    let _ = mgr.restore(&ckpt.id);
-                }
-            }
-        }
+        self.rollback_if_enabled(&policy, pre_turn_ckpt.as_ref().map(|c| c.id.as_str()));
         anyhow::bail!(
             "step limit ({}) reached without a final answer",
             self.max_steps
         )
+    }
+
+    fn rollback_if_enabled(
+        &self,
+        policy: &checkpoint::CheckpointPolicy,
+        pre_turn_ckpt_id: Option<&str>,
+    ) {
+        if !policy.auto_rollback {
+            return;
+        }
+        if let Some(vfs_svc) = self.ctx.service::<Arc<vfs::TransactionalVfs>>() {
+            let _ = vfs_svc.rollback();
+        }
+        if let Some(ckpt_id) = pre_turn_ckpt_id {
+            if let Some(mgr) = self.ctx.service::<checkpoint::CheckpointManager>() {
+                let _ = mgr.restore(ckpt_id);
+            }
+        }
     }
 
     /// Emit a dedicated `FileEdit` event with a unified diff for Desktop Diff / `--shadow`.
@@ -2343,5 +2401,100 @@ mod tests {
             Message::Tool { id, content }
                 if id == "c1" && content.contains("error: malformed JSON arguments for `echo`")
         )));
+    }
+
+    #[test]
+    fn empty_reply_retries_and_recovers_instead_of_silently_dropping_turn() {
+        let ctx = Context::new();
+        let llm = Script(Mutex::new(vec![
+            asst("", vec![]),
+            asst("   \n\t ", vec![]),
+            asst("Final visible answer", vec![]),
+        ]));
+        let agent = Agent {
+            ctx: &ctx,
+            llm: &llm,
+            tools: vec![Box::new(Echo)],
+            approver: &AllowAll,
+            log: &SessionLog::none(),
+            max_steps: 6,
+        };
+        let mut h = vec![];
+        let res = agent.run_turn(&mut h, "do something").unwrap();
+        assert_eq!(res, "Final visible answer");
+        let nudges = h
+            .iter()
+            .filter(|m| matches!(m, Message::User { text } if text.starts_with("[empty reply]")))
+            .count();
+        assert_eq!(nudges, 2);
+    }
+
+    #[test]
+    fn repeated_empty_replies_fail_explicitly() {
+        let ctx = Context::new();
+        let llm = Script(Mutex::new(vec![
+            asst("", vec![]),
+            asst("", vec![]),
+            asst("", vec![]),
+        ]));
+        let agent = Agent {
+            ctx: &ctx,
+            llm: &llm,
+            tools: vec![Box::new(Echo)],
+            approver: &AllowAll,
+            log: &SessionLog::none(),
+            max_steps: 6,
+        };
+        let mut h = vec![];
+        let err = agent.run_turn(&mut h, "do something").unwrap_err();
+        assert!(err.to_string().contains("consecutive empty replies"));
+    }
+
+    #[test]
+    fn cancel_mid_tool_batch_records_cancelled_results_for_remaining_calls() {
+        struct CancelAfterFirst {
+            token: CancelToken,
+        }
+        impl Tool for CancelAfterFirst {
+            fn spec(&self) -> ToolSpec {
+                ToolSpec {
+                    name: "cancel_after".into(),
+                    description: "cancels token on run".into(),
+                    parameters: serde_json::json!({"type": "object"}),
+                }
+            }
+            fn mutating(&self) -> bool {
+                false
+            }
+            fn run(&self, _: &Value) -> Result<String> {
+                self.token.cancel();
+                Ok("first ok".into())
+            }
+        }
+
+        let token = CancelToken::new();
+        let ctx = Context::new();
+        let _p_cancel = ctx.mount(&CancelTokenPlugin(token.clone()));
+        let llm = Script(Mutex::new(vec![asst(
+            "",
+            vec![call("c1", "cancel_after"), call("c2", "cancel_after")],
+        )]));
+        let agent = Agent {
+            ctx: &ctx,
+            llm: &llm,
+            tools: vec![Box::new(CancelAfterFirst { token })],
+            approver: &AllowAll,
+            log: &SessionLog::none(),
+            max_steps: 3,
+        };
+        let mut h = vec![];
+        let err = agent.run_turn(&mut h, "run two tools").unwrap_err();
+        assert!(err.to_string().contains("turn cancelled by client"));
+        assert!(h.iter().any(
+            |m| matches!(m, Message::Tool { id, content } if id == "c1" && content == "first ok")
+        ));
+        assert!(h.iter().any(
+            |m| matches!(m, Message::Tool { id, content } if id == "c2" && content == "cancelled by client")
+        ));
     }
 }
