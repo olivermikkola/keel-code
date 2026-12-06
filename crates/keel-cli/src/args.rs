@@ -17,6 +17,7 @@ pub const BOOL_FLAGS: &[&str] = &[
     "--no-toolchains",
     "--dump-config",
     "--json",
+    "--acp",
     "--auto-rollback",
     "--apply",
     "--help",
