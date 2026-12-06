@@ -118,6 +118,21 @@ class EvidenceTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "distinct, nonempty"):
                 analyze.report(self.root, harnesses, [])
 
+    def test_cost_and_time_per_solved_task_and_small_sample_note(self):
+        self.write("results.jsonl", [
+            self.row("keel", "one", passed=True, secs=20.0, total_tokens=1000, pytest="2 passed"),
+            self.row("keel", "two", passed=False, secs=40.0, total_tokens=2000, pytest="1 failed"),
+            self.row("minimal", "one", passed=True, secs=30.0, total_tokens=3000, pytest="2 passed"),
+            self.row("minimal", "two", passed=True, secs=30.0, total_tokens=3000, pytest="2 passed"),
+        ])
+        data, markdown = analyze.report(self.root, ["keel", "minimal"], [])
+        self.assertEqual(data["summary"]["keel"]["secs_per_solved"], 60.0)
+        self.assertEqual(data["summary"]["keel"]["tokens_per_solved"], 3000)
+        self.assertEqual(data["summary"]["minimal"]["secs_per_solved"], 30.0)
+        self.assertEqual(data["summary"]["minimal"]["tokens_per_solved"], 3000)
+        self.assertIn("## Cost and time per solved task", markdown)
+        self.assertIn("< 89 target", markdown)
+
 
 if __name__ == "__main__":
     unittest.main()
