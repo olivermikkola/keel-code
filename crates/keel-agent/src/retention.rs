@@ -3,9 +3,15 @@
 use std::path::Path;
 use std::time::SystemTime;
 
+/// Journals Keel Desktop keeps for its Code threads live in `~/.keel/sessions`
+/// beside the CLI's own, so a terminal can list and resume them. They belong to
+/// a Desktop thread, not to a CLI run, so pruning never removes or counts them.
+pub const DESKTOP_JOURNAL_PREFIX: &str = "keel-desktop-";
+
 /// Delete the oldest regular files in `dir` with extension `ext` until at most `keep`
 /// files and `max_total_bytes` remain. The `protect`ed file (e.g. the one currently
-/// being written) is never removed. Symlinks and other entries are ignored.
+/// being written) and Keel Desktop thread journals ([`DESKTOP_JOURNAL_PREFIX`]) are
+/// never removed. Symlinks and other entries are ignored.
 /// Returns the number of files removed. All errors are non-fatal.
 pub fn prune_oldest(
     dir: &Path,
@@ -26,6 +32,13 @@ pub fn prune_oldest(
             }
             let path = e.path();
             if path.extension().and_then(|s| s.to_str()) != Some(ext) {
+                return None;
+            }
+            if path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with(DESKTOP_JOURNAL_PREFIX))
+            {
                 return None;
             }
             Some((
@@ -110,6 +123,19 @@ mod tests {
         assert_eq!(removed, 1);
         assert!(protect.exists() && d.join("new.keelrec").exists());
         assert!(!d.join("mid.keelrec").exists());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn never_prunes_keel_desktop_thread_journals() {
+        let d = tmp("desktop");
+        touch(&d, "keel-desktop-thread.jsonl", 100, 10_000);
+        for i in 0..3 {
+            touch(&d, &format!("session-{i}.jsonl"), 100, 100 - i * 10);
+        }
+        assert_eq!(prune_oldest(&d, "jsonl", 1, 150, None), 2);
+        assert!(d.join("keel-desktop-thread.jsonl").exists());
+        assert!(d.join("session-2.jsonl").exists());
         let _ = std::fs::remove_dir_all(&d);
     }
 
