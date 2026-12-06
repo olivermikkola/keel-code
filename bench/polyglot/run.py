@@ -15,6 +15,7 @@ opencode, and `uv tool run --from aider-chat aider` cached once.
 
 import argparse
 import hashlib
+import http.server
 import json
 import math
 import os
@@ -24,7 +25,9 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
+import urllib.error
 import urllib.request
 from pathlib import Path
 
@@ -34,6 +37,9 @@ CONTEXT = 16384
 SCORE_TIMEOUT = 120
 REAL_HOME = Path.home()
 KEEL_BIN = str(REAL_HOME / ".local/bin/keel")
+MINIMAL_BIN = str(Path(__file__).resolve().with_name("minimal_control.py"))
+KNOWN_HARNESSES = {"keel", "opencode", "aider", "pi", "minimal"}
+POLYGLOT_LANGS = ("python", "javascript", "go", "rust", "java", "cpp")
 
 PROMPT = (
     "Solve this coding exercise. The instructions are in .docs/instructions.md"
@@ -87,13 +93,155 @@ def sandbox(ws, home, readonly=()):
                    "--chdir", str(ws), "--remount-ro", "/", "--die-with-parent"]
 
 
-def harness_cmd(name, ws, prompt, stubs, test):
+class MeterProxy:
+    """Transparent local HTTP proxy that meters prompt/completion tokens per attempt."""
+
+    def __init__(self, upstream_base_url: str):
+        self.upstream = upstream_base_url.rstrip("/")
+        self.stats = {
+            "llm_requests": 0,
+            "prompt_tokens": 0,
+            "completion_tokens": 0,
+            "total_tokens": 0,
+        }
+        self._lock = threading.Lock()
+        proxy = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *_args):
+                pass
+
+            def _record_usage(self, usage):
+                if not isinstance(usage, dict):
+                    return
+                pt = int(usage.get("prompt_tokens") or 0)
+                ct = int(usage.get("completion_tokens") or 0)
+                tt = int(usage.get("total_tokens") or (pt + ct))
+                with proxy._lock:
+                    proxy.stats["prompt_tokens"] += pt
+                    proxy.stats["completion_tokens"] += ct
+                    proxy.stats["total_tokens"] += tt
+
+            def _forward(self, method):
+                length = int(self.headers.get("Content-Length", "0") or 0)
+                body = self.rfile.read(length) if length > 0 else None
+                is_chat = self.path.endswith("/chat/completions")
+                if is_chat and body:
+                    with proxy._lock:
+                        proxy.stats["llm_requests"] += 1
+                    try:
+                        parsed = json.loads(body)
+                        if parsed.get("stream") and "stream_options" not in parsed:
+                            parsed["stream_options"] = {"include_usage": True}
+                            body = json.dumps(parsed).encode()
+                    except ValueError:
+                        pass
+                target = proxy.upstream + self.path.removeprefix("/v1")
+                headers = {
+                    k: v
+                    for k, v in self.headers.items()
+                    if k.lower() not in ("host", "content-length", "connection")
+                }
+                req = urllib.request.Request(target, data=body, headers=headers, method=method)
+                try:
+                    with urllib.request.urlopen(req, timeout=600) as resp:
+                        raw = resp.read()
+                        ctype = resp.headers.get("Content-Type", "application/json")
+                        self.send_response(resp.status)
+                        self.send_header("Content-Type", ctype)
+                        self.send_header("Content-Length", str(len(raw)))
+                        self.end_headers()
+                        self.wfile.write(raw)
+                        if is_chat:
+                            self._extract_usage(raw, ctype)
+                except urllib.error.HTTPError as err:
+                    raw = err.read()
+                    self.send_response(err.code)
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+
+            def _extract_usage(self, raw: bytes, ctype: str):
+                text = raw.decode("utf-8", errors="replace")
+                if "event-stream" in ctype or text.lstrip().startswith("data:"):
+                    for line in text.splitlines():
+                        if not line.startswith("data:"):
+                            continue
+                        payload = line[5:].strip()
+                        if not payload or payload == "[DONE]":
+                            continue
+                        try:
+                            obj = json.loads(payload)
+                        except ValueError:
+                            continue
+                        if isinstance(obj, dict) and obj.get("usage"):
+                            self._record_usage(obj["usage"])
+                else:
+                    try:
+                        obj = json.loads(text)
+                        if isinstance(obj, dict) and obj.get("usage"):
+                            self._record_usage(obj["usage"])
+                    except ValueError:
+                        pass
+
+            def do_GET(self):
+                self._forward("GET")
+
+            def do_POST(self):
+                self._forward("POST")
+
+        self._server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        port = self._server.server_address[1]
+        self.base_url = f"http://127.0.0.1:{port}/v1"
+        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+
+    def __enter__(self):
+        self._thread.start()
+        return self
+
+    def __exit__(self, *_exc):
+        self._server.shutdown()
+        self._server.server_close()
+
+
+def discover_exercises(exercises_root: Path):
+    """Discover exercises from either a single-language dir or a multi-language polyglot root."""
+    multi = {}
+    for lang in POLYGLOT_LANGS:
+        practice = exercises_root / lang / "exercises" / "practice"
+        if practice.is_dir():
+            for p in sorted(practice.iterdir()):
+                if p.is_dir() and not p.name.startswith("."):
+                    multi[f"{lang}__{p.name}"] = p
+    if multi:
+        return multi
+    return {p.name: p for p in sorted(exercises_root.iterdir()) if p.is_dir() and not p.name.startswith(".")}
+
+
+def harness_cmd(name, ws, prompt, stubs, test, base_url=None):
+    url = base_url or BASE_URL
     if name == "keel":
         return [KEEL_BIN, "run", "--yolo", "--model", MODEL,
-                "--base-url", BASE_URL, "--root", str(ws),
+                "--base-url", url, "--root", str(ws),
                 "--log", str(ws.parent / "home/session.jsonl"), "--", prompt], ()
+    if name == "minimal":
+        return ["/usr/bin/python3", MINIMAL_BIN, "--model", MODEL,
+                "--base-url", url, "--root", str(ws), prompt], [Path(MINIMAL_BIN)]
+    if name == "pi":
+        pi_bin = REAL_HOME / ".npm-global/bin/pi"
+        if not pi_bin.exists():
+            found = shutil.which("pi")
+            pi_bin = Path(found) if found else pi_bin
+        return [str(pi_bin), "--provider", "openai", "--model", MODEL,
+                "--base-url", url, "--print", prompt], ()
     if name == "opencode":
-        (ws / "opencode.json").write_text(json.dumps(OPENCODE_CONFIG))
+        cfg = json.loads(json.dumps(OPENCODE_CONFIG))
+        cfg["provider"]["llama"]["options"]["baseURL"] = url
+        cfg["provider"]["llama"]["models"] = {
+            MODEL: {"name": MODEL, "limit": {"context": CONTEXT, "output": 4096}}
+        }
+        cfg["model"] = f"llama/{MODEL}"
+        (ws / "opencode.json").write_text(json.dumps(cfg))
         # A fresh service port prevents connecting to a different attempt.
         svc = ws.parent / "home/.config/opencode/service.json"
         if not svc.exists():
@@ -108,7 +256,7 @@ def harness_cmd(name, ws, prompt, stubs, test):
         if len(environments) != 1:
             raise RuntimeError("cache exactly one Aider environment with uv tool run first")
         return [str(environments[0].resolve()),
-                "--model", f"openai/{MODEL}", "--openai-api-base", BASE_URL,
+                "--model", f"openai/{MODEL}", "--openai-api-base", url,
                 "--openai-api-key", "local", "--yes-always", "--no-auto-commits",
                 "--no-show-model-warnings", "--no-check-update", "--analytics-disable",
                 "--no-gitignore", "--no-show-release-notes", "--no-browser", "--auto-test", "--test-cmd", f"/usr/bin/python3 -m pytest -q {test}",
@@ -205,39 +353,44 @@ def attempt(name, src, timeout, artifact, ws, home, row):
     test = tests[0]
     append = " and .docs/instructions.append.md" if (ws / ".docs/instructions.append.md").exists() else ""
     prompt = PROMPT.format(append=append, stubs=", ".join(stubs), test=test)
-    cmd, extra = harness_cmd(name, ws, prompt, stubs, test)
-
-    subprocess.run([*sandbox(ws, home), "python3", "-c", "import pytest"],
-                   capture_output=True, text=True, check=True, timeout=20)
-    (artifact / "command.json").write_text(json.dumps(cmd, indent=2) + "\n")
-    with Path(cmd[0]).open("rb") as binary:
-        row["agent_executable_sha256"] = hashlib.file_digest(binary, "sha256").hexdigest()
-    startup = subprocess.run([*sandbox(ws, home), cmd[0], "--version"],
-                             capture_output=True, text=True, timeout=30)
-    (artifact / "startup.stdout").write_text(startup.stdout)
-    (artifact / "startup.stderr").write_text(startup.stderr)
-    startup.check_returncode()
-    t0 = time.time()
-    peak = tctl()
-    row["outcome"] = "agent_error"
-    with open(artifact / "agent.log", "w") as log:
-        agent = subprocess.Popen(["nice", "-n", "19", *sandbox(ws, home, extra), *cmd],
-                                 stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
-                                 start_new_session=True)
-        agent_exit = None
+    with MeterProxy(BASE_URL) as proxy:
         try:
-            while agent_exit is None:
-                try:
-                    agent_exit = agent.wait(timeout=min(10, timeout))
-                except subprocess.TimeoutExpired:
-                    peak = max(peak, tctl())
-                    if peak > 95 or time.time() - t0 > timeout:
-                        agent_exit = "too_hot" if peak > 95 else "timeout"
-        finally:
-            if agent.poll() is None:
-                os.killpg(agent.pid, 9)
-            agent.wait()
-            row.update(secs=round(time.time() - t0, 1), agent_exit=agent_exit, peak_tctl=peak)
+            cmd, extra = harness_cmd(name, ws, prompt, stubs, test, base_url=proxy.base_url)
+        except TypeError:
+            cmd, extra = harness_cmd(name, ws, prompt, stubs, test)
+
+        subprocess.run([*sandbox(ws, home), "python3", "-c", "import pytest"],
+                       capture_output=True, text=True, check=True, timeout=20)
+        (artifact / "command.json").write_text(json.dumps(cmd, indent=2) + "\n")
+        with Path(cmd[0]).open("rb") as binary:
+            row["agent_executable_sha256"] = hashlib.file_digest(binary, "sha256").hexdigest()
+        startup = subprocess.run([*sandbox(ws, home), cmd[0], "--version"],
+                                 capture_output=True, text=True, timeout=30)
+        (artifact / "startup.stdout").write_text(startup.stdout)
+        (artifact / "startup.stderr").write_text(startup.stderr)
+        startup.check_returncode()
+        t0 = time.time()
+        peak = tctl()
+        row["outcome"] = "agent_error"
+        with open(artifact / "agent.log", "w") as log:
+            agent = subprocess.Popen(["nice", "-n", "19", *sandbox(ws, home, extra), *cmd],
+                                     stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
+                                     start_new_session=True)
+            agent_exit = None
+            try:
+                while agent_exit is None:
+                    try:
+                        agent_exit = agent.wait(timeout=min(10, timeout))
+                    except subprocess.TimeoutExpired:
+                        peak = max(peak, tctl())
+                        if peak > 95 or time.time() - t0 > timeout:
+                            agent_exit = "too_hot" if peak > 95 else "timeout"
+            finally:
+                if agent.poll() is None:
+                    os.killpg(agent.pid, 9)
+                agent.wait()
+                row.update(secs=round(time.time() - t0, 1), agent_exit=agent_exit, peak_tctl=peak)
+        row.update(proxy.stats)
     secs = round(time.time() - t0, 1)
     row.update(secs=secs, agent_exit=agent_exit, peak_tctl=peak, outcome="scoring_error")
     row["tampered_test"] = any((ws / t).is_symlink() or not (ws / t).is_file()
@@ -280,15 +433,18 @@ def main():
     ap.add_argument("--only", default="")
     ap.add_argument("--timeout", type=int, default=300)
     ap.add_argument("--keel-bin", default=KEEL_BIN)
+    ap.add_argument("--base-url", default=BASE_URL)
+    ap.add_argument("--model", default=MODEL)
     ap.add_argument("--repeat", type=int, default=1)
     ap.add_argument("--stop-at", default="")
     a = ap.parse_args()
-    if a.timeout <= 0 or a.repeat <= 0 or set(a.harness.split(",")) - {"keel", "opencode", "aider"}:
+    if a.timeout <= 0 or a.repeat <= 0 or set(a.harness.split(",")) - KNOWN_HARNESSES:
         ap.error("positive timeout/repeat and known harness names are required")
     if a.stop_at:
         time.strptime(a.stop_at, "%H:%M")
     a.out, a.exercises = a.out.resolve(), a.exercises.resolve()
-    names = sorted(p.name for p in a.exercises.iterdir() if p.is_dir())
+    discovered = discover_exercises(a.exercises)
+    names = sorted(discovered.keys())
     if a.only:
         if set(a.only.split(",")) - set(names):
             ap.error("unknown exercise name")
@@ -296,6 +452,8 @@ def main():
     if not names:
         ap.error("no exercises selected")
     globals()["KEEL_BIN"] = str(Path(a.keel_bin).resolve())
+    globals()["BASE_URL"] = a.base_url
+    globals()["MODEL"] = a.model
     a.out.mkdir(parents=True, exist_ok=True)
     manifest = {"protocol": "isolated-attempt-v2", "model": MODEL, "base_url": BASE_URL,
                 "scoring_timeout": SCORE_TIMEOUT,
@@ -332,7 +490,7 @@ def main():
                 except TimeoutError as error:
                     print(error)
                     return
-                r = run_one(h, a.exercises / ex, a.out, a.timeout, rep)
+                r = run_one(h, discovered[ex], a.out, a.timeout, rep)
                 print(json.dumps(r), flush=True)
                 if r.get("peak_tctl", 0) > 95 or r["outcome"] != "completed":
                     raise SystemExit("benchmark stopped; inspect the archived attempt before resuming")

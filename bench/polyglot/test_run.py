@@ -81,6 +81,75 @@ class RunnerTests(unittest.TestCase):
             self.assertEqual((out / row["artifact"] / "workspace/solution.py").read_text(), "preserve this")
             self.assertEqual(len((out / "results.jsonl").read_text().splitlines()), 1)
 
+    def test_discover_exercises_supports_multi_language_polyglot_root(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            for lang in ("python", "javascript", "go"):
+                for i in range(30):
+                    (root / lang / "exercises" / "practice" / f"task-{i:02d}").mkdir(parents=True)
+            found = runner.discover_exercises(root)
+            self.assertEqual(len(found), 90)
+            self.assertIn("python__task-00", found)
+            self.assertIn("go__task-29", found)
+
+    def test_minimal_and_pi_harness_cmds_use_metered_base_url(self):
+        with tempfile.TemporaryDirectory() as folder:
+            ws = Path(folder) / "ws"
+            ws.mkdir()
+            cmd_min, extra_min = runner.harness_cmd("minimal", ws, "solve", ["a.py"], "a_test.py", base_url="http://127.0.0.1:9999/v1")
+            self.assertIn("http://127.0.0.1:9999/v1", cmd_min)
+            self.assertEqual(len(extra_min), 1)
+            cmd_pi, _ = runner.harness_cmd("pi", ws, "solve", ["a.py"], "a_test.py", base_url="http://127.0.0.1:9999/v1")
+            self.assertIn("http://127.0.0.1:9999/v1", cmd_pi)
+
+    def test_meter_proxy_records_json_and_sse_token_usage(self):
+        class FakeLLM(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *_a):
+                pass
+            def do_POST(self):
+                n = int(self.headers.get("Content-Length", "0"))
+                req = json.loads(self.rfile.read(n))
+                if req.get("stream"):
+                    body = (
+                        'data: {"choices":[{"delta":{"content":"hi"}}]}\n\n'
+                        'data: {"choices":[],"usage":{"prompt_tokens":100,"completion_tokens":25,"total_tokens":125}}\n\n'
+                        'data: [DONE]\n\n'
+                    ).encode()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream")
+                else:
+                    body = json.dumps({
+                        "choices": [{"message": {"role": "assistant", "content": "ok"}}],
+                        "usage": {"prompt_tokens": 40, "completion_tokens": 10, "total_tokens": 50},
+                    }).encode()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), FakeLLM)
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            with runner.MeterProxy(f"http://127.0.0.1:{port}/v1") as proxy:
+                for stream in (False, True):
+                    req = runner.urllib.request.Request(
+                        proxy.base_url + "/chat/completions",
+                        data=json.dumps({"model": "m", "messages": [], "stream": stream}).encode(),
+                        headers={"Content-Type": "application/json"},
+                    )
+                    with runner.urllib.request.urlopen(req, timeout=5) as r:
+                        r.read()
+                self.assertEqual(proxy.stats["llm_requests"], 2)
+                self.assertEqual(proxy.stats["prompt_tokens"], 140)
+                self.assertEqual(proxy.stats["completion_tokens"], 35)
+                self.assertEqual(proxy.stats["total_tokens"], 175)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
 
 @unittest.skipUnless(os.environ.get("KEEL_BENCH_SANDBOX_TESTS") == "1", "requires working bubblewrap namespaces")
 class SandboxTests(unittest.TestCase):

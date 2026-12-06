@@ -134,8 +134,23 @@ def report(run, harnesses, sessions):
         attempts.append({**row, "rep": rep, "test_fraction": fraction(row),
                          "agent_log_present": log.exists(),
                          "context_error_text_seen": context_error})
+    summary = {}
+    for harness in harnesses:
+        selected = [b[harness] for b in matched]
+        solved = sum(r["passed"] for r in selected)
+        total_secs = round(sum(r["secs"] for r in selected), 1)
+        token_rows = [r["total_tokens"] for r in selected if isinstance(r.get("total_tokens"), int)]
+        total_tokens = sum(token_rows) if token_rows else None
+        summary[harness] = {
+            "solved": solved,
+            "matched_runs": len(selected),
+            "total_secs": total_secs,
+            "secs_per_solved": round(total_secs / solved, 1) if solved else None,
+            "total_tokens": total_tokens,
+            "tokens_per_solved": round(total_tokens / solved) if solved and total_tokens is not None else None,
+        }
     result = {"recorded_attempts": len(rows), "matched_blocks": len(matched),
-              "harnesses": harnesses, "warnings": warnings,
+              "harnesses": harnesses, "summary": summary, "warnings": warnings,
               "attempts": attempts, "sessions": diagnostics}
     lines = ["# Polyglot evidence", "",
              f"{len(rows)} recorded attempts; {len(matched)} complete matched blocks.",
@@ -150,6 +165,15 @@ def report(run, harnesses, sessions):
         lines.append(f"| {cell(harness)} | {sum(r['passed'] for r in selected)} | "
                      f"{len(selected)} | {mean} | {len(fractions)} | "
                      f"{sum(r.get('agent_exit') == 'timeout' for r in selected)} |")
+    lines += ["", "## Cost and time per solved task", "",
+              "| Harness | Solved | Total secs | Secs / solved | Total tokens | Tokens / solved |",
+              "|---|---:|---:|---:|---:|---:|"]
+    for harness in harnesses:
+        s = summary[harness]
+        sps = f"{s['secs_per_solved']:.1f}s" if s["secs_per_solved"] is not None else "n/a"
+        ttok = str(s["total_tokens"]) if s["total_tokens"] is not None else "unknown"
+        tps = str(s["tokens_per_solved"]) if s["tokens_per_solved"] is not None else "n/a"
+        lines.append(f"| {cell(harness)} | {s['solved']} | {s['total_secs']:.1f}s | {sps} | {ttok} | {tps} |")
     lines += ["", "Partial credit averages each attempt's passing-test fraction; it is not a solve rate.",
               "Collection errors and missing test counts remain unknown, rather than zero.", "",
               "## Recorded attempts", "",
@@ -178,6 +202,8 @@ def report(run, harnesses, sessions):
               "- Stock harness defaults can differ; this report does not verify matched sampling.",
               "- Legacy pilot runs expose reference solutions; isolated-attempt-v1 uses runtime-only mounts.",
               "- Do not change architecture or declare a winner from partial credit on this small sample."]
+    if len(matched) < 89:
+        lines.append(f"- Sample size note: {len(matched)} matched blocks (< 89 target); treat as pilot signal only, not a verdict.")
     lines += ["", *[f"Warning: {w}" for w in warnings]]
     return result, "\n".join(lines) + "\n"
 
