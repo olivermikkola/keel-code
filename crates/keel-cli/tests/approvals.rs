@@ -234,6 +234,7 @@ fn acp_stdio_session_streams_updates_and_honors_permissions() {
         serde_json::from_str(&rx.recv_timeout(Duration::from_secs(10)).unwrap()).unwrap();
     assert_eq!(init["id"], 1);
     assert_eq!(init["result"]["agentInfo"]["name"], "keel");
+    assert!(init["result"]["_meta"]["keel"]["sandbox"].is_string());
 
     writeln!(
         stdin,

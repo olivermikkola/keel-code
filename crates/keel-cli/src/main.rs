@@ -3734,6 +3734,14 @@ fn run_acp_stdio(
                 },
                 "agentCapabilities": {
                     "loadSession": true,
+                },
+                // Same facts the --json `capabilities` line reports: clients such
+                // as Keel Desktop refuse to run commands on a Mac without
+                // Seatbelt confinement, so they need the sandbox kind up front.
+                "_meta": {
+                    "keel": {
+                        "sandbox": keel_agent::sandbox::platform_sandbox_kind(),
+                    }
                 }
             })),
             "session/new" => {
