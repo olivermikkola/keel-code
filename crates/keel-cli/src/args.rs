@@ -160,6 +160,28 @@ pub fn check_subcommand_typo(args: &[String]) -> Result<(), String> {
     }
 }
 
+/// The lone bare word that `keel <word>` got, if that is all it got and it is
+/// not a command (`keel desktop`). Typed by hand, that's usually a command
+/// someone expected to exist, not a task worth starting a model for.
+pub fn lone_unknown_word(args: &[String]) -> Option<&str> {
+    let [word] = args else { return None };
+    let bare = !word.is_empty()
+        && word
+            .chars()
+            .all(|c| c.is_alphanumeric() || c == '-' || c == '_');
+    (bare && !SUBCOMMANDS.contains(&word.as_str()) && word != "tui").then_some(word.as_str())
+}
+
+/// What to tell someone who typed `keel <word>` by hand.
+pub fn lone_word_question(word: &str) -> String {
+    let hint = match word {
+        "desktop" | "app" | "gui" => "\n  To open Keel Desktop, run: keel-desktop",
+        "cockpit" | "ui" | "chat" => "\n  For the terminal cockpit, run: keel",
+        _ => "",
+    };
+    format!("'{word}' isn't a keel command.{hint}\nSend \"{word}\" to the model as a task? [y/N] ")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -204,6 +226,19 @@ mod tests {
         let mut none = v(&["hello"]);
         assert!(split_literal_tail(&mut none).is_empty());
         assert_eq!(none, v(&["hello"]));
+    }
+
+    #[test]
+    fn a_lone_unknown_word_is_flagged_but_tasks_and_commands_are_not() {
+        assert_eq!(lone_unknown_word(&v(&["desktop"])), Some("desktop"));
+        assert_eq!(lone_unknown_word(&v(&["hello"])), Some("hello"));
+        assert_eq!(lone_unknown_word(&v(&["patch"])), None);
+        assert_eq!(lone_unknown_word(&v(&["tui"])), None);
+        assert_eq!(lone_unknown_word(&v(&["fix the bug"])), None);
+        assert_eq!(lone_unknown_word(&v(&["fix", "it"])), None);
+        assert_eq!(lone_unknown_word(&v(&["why?"])), None);
+        assert!(lone_word_question("desktop").contains("keel-desktop"));
+        assert!(lone_word_question("hello").ends_with("[y/N] "));
     }
 
     #[test]
