@@ -1,2 +1,5 @@
 target/
 __pycache__/
+
+# Keel Code's own per-project state (session recordings, tree cache)
+.keel/

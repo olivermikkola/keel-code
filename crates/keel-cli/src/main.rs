@@ -443,6 +443,24 @@ fn cli_edit(mut args: Vec<String>) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Keel keeps per-project state in `<root>/.keel/` (session recordings with
+/// every prompt, checkpoints, the tree cache). A `.gitignore` of `*` inside it
+/// keeps all of that out of commits in any repo, without touching the repo's
+/// own `.gitignore`. Never overwrites one the person wrote.
+fn keep_keel_state_out_of_git(root: &std::path::Path) {
+    let dir = root.join(".keel");
+    let ignore = dir.join(".gitignore");
+    if ignore.exists() {
+        return;
+    }
+    if std::fs::create_dir_all(&dir).is_ok() {
+        let _ = std::fs::write(
+            &ignore,
+            "# Keel Code's local state (session recordings, checkpoints). Not for commits.\n*\n",
+        );
+    }
+}
+
 /// Resolves the workspace (`--root`, else the current directory) and refuses
 /// the home folder or `/`: the agent would see shell history, keys and every
 /// other project, and Landlock would let the shell write to all of it.
@@ -1934,6 +1952,9 @@ fn main() -> anyhow::Result<()> {
             }
         })?
     };
+    if !bench_mode {
+        keep_keel_state_out_of_git(&root);
+    }
 
     // Validate before mounting plugins, creating logs, or making model calls.
     // Explicit resume must never silently turn into a fresh conversation.
