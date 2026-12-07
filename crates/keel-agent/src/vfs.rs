@@ -551,24 +551,133 @@ fn format_simple_unified_diff(
     s.push_str(&format!("--- {a_hdr}\n+++ {b_hdr}\n"));
     let old_lines: Vec<&str> = old_text.lines().collect();
     let new_lines: Vec<&str> = new_text.lines().collect();
-    s.push_str(&format!(
-        "@@ -1,{} +1,{} @@\n",
-        old_lines.len(),
-        new_lines.len()
-    ));
-    for l in &old_lines {
-        if !new_lines.contains(l) {
-            s.push_str(&format!("-{l}\n"));
-        } else {
-            s.push_str(&format!(" {l}\n"));
+    let ops = line_ops(&old_lines, &new_lines);
+    for hunk in hunk_ranges(&ops, DIFF_CONTEXT_LINES) {
+        let (mut old_before, mut new_before) = (0usize, 0usize);
+        for (op, _) in &ops[..hunk.start] {
+            match op {
+                LineOp::Same => {
+                    old_before += 1;
+                    new_before += 1;
+                }
+                LineOp::Removed => old_before += 1,
+                LineOp::Added => new_before += 1,
+            }
         }
-    }
-    for l in &new_lines {
-        if !old_lines.contains(l) {
-            s.push_str(&format!("+{l}\n"));
+        let slice = &ops[hunk.clone()];
+        let old_count = slice.iter().filter(|(op, _)| *op != LineOp::Added).count();
+        let new_count = slice
+            .iter()
+            .filter(|(op, _)| *op != LineOp::Removed)
+            .count();
+        // Unified diff numbers a range from 1; an empty range names the line before it.
+        let old_start = if old_count == 0 {
+            old_before
+        } else {
+            old_before + 1
+        };
+        let new_start = if new_count == 0 {
+            new_before
+        } else {
+            new_before + 1
+        };
+        s.push_str(&format!(
+            "@@ -{old_start},{old_count} +{new_start},{new_count} @@\n"
+        ));
+        for (op, line) in slice {
+            let sign = match op {
+                LineOp::Same => ' ',
+                LineOp::Removed => '-',
+                LineOp::Added => '+',
+            };
+            s.push(sign);
+            s.push_str(line);
+            s.push('\n');
         }
     }
     s
+}
+
+/// Unchanged lines shown around each change, as in `git diff`.
+const DIFF_CONTEXT_LINES: usize = 3;
+/// Above this many LCS cells (changed old lines × changed new lines) the
+/// changed middle is shown as removed-then-added instead of a minimal diff.
+const DIFF_MAX_LCS_CELLS: usize = 4_000_000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LineOp {
+    Same,
+    Removed,
+    Added,
+}
+
+/// Line-level edit script in file order. Shared leading and trailing lines are
+/// trimmed first (most edits are local), then the changed middle gets a
+/// longest-common-subsequence alignment.
+fn line_ops<'a>(old: &[&'a str], new: &[&'a str]) -> Vec<(LineOp, &'a str)> {
+    let prefix = old.iter().zip(new).take_while(|(a, b)| a == b).count();
+    let suffix = old[prefix..]
+        .iter()
+        .rev()
+        .zip(new[prefix..].iter().rev())
+        .take_while(|(a, b)| a == b)
+        .count();
+    let a = &old[prefix..old.len() - suffix];
+    let b = &new[prefix..new.len() - suffix];
+    let mut ops: Vec<(LineOp, &str)> = old[..prefix].iter().map(|l| (LineOp::Same, *l)).collect();
+    if a.len().saturating_mul(b.len()) <= DIFF_MAX_LCS_CELLS {
+        // lcs[i][j] = length of the LCS of a[i..] and b[j..].
+        let width = b.len() + 1;
+        let mut lcs = vec![0u32; (a.len() + 1) * width];
+        for i in (0..a.len()).rev() {
+            for j in (0..b.len()).rev() {
+                lcs[i * width + j] = if a[i] == b[j] {
+                    lcs[(i + 1) * width + j + 1] + 1
+                } else {
+                    lcs[(i + 1) * width + j].max(lcs[i * width + j + 1])
+                };
+            }
+        }
+        let (mut i, mut j) = (0, 0);
+        while i < a.len() && j < b.len() {
+            if a[i] == b[j] {
+                ops.push((LineOp::Same, a[i]));
+                i += 1;
+                j += 1;
+            } else if lcs[(i + 1) * width + j] >= lcs[i * width + j + 1] {
+                ops.push((LineOp::Removed, a[i]));
+                i += 1;
+            } else {
+                ops.push((LineOp::Added, b[j]));
+                j += 1;
+            }
+        }
+        ops.extend(a[i..].iter().map(|l| (LineOp::Removed, *l)));
+        ops.extend(b[j..].iter().map(|l| (LineOp::Added, *l)));
+    } else {
+        ops.extend(a.iter().map(|l| (LineOp::Removed, *l)));
+        ops.extend(b.iter().map(|l| (LineOp::Added, *l)));
+    }
+    ops.extend(old[old.len() - suffix..].iter().map(|l| (LineOp::Same, *l)));
+    ops
+}
+
+/// Index ranges into `ops` for each hunk: every change plus `context`
+/// unchanged lines on each side, merging changes whose context would touch.
+fn hunk_ranges(ops: &[(LineOp, &str)], context: usize) -> Vec<std::ops::Range<usize>> {
+    let mut ranges: Vec<std::ops::Range<usize>> = Vec::new();
+    for (idx, (op, _)) in ops.iter().enumerate() {
+        if *op == LineOp::Same {
+            continue;
+        }
+        let start = idx.saturating_sub(context);
+        let end = (idx + context + 1).min(ops.len());
+        match ranges.last_mut() {
+            Some(last) if start <= last.end => last.end = last.end.max(end),
+            _ => ranges.push(start..end),
+        }
+    }
+    ranges
 }
 
 // ---- Kernel Tools for Transactional VFS control ----
@@ -712,6 +821,53 @@ impl Plugin for VfsPlugin {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn diff_puts_an_insertion_where_it_happened_with_three_lines_of_context() {
+        // Before: a 1,000-line file showed as "@@ -1,1000 +1,1002 @@" with every
+        // line, and the inserted lines were appended at the end of the file.
+        let old: String = (1..=1000).map(|n| format!("line {n}\n")).collect();
+        let new = old.replace("line 500\n", "line 500\nnew a\nnew b\n");
+        let diff = format_simple_unified_diff("f.rs", true, true, &old, &new);
+        assert_eq!(
+            diff,
+            "--- a/f.rs\n+++ b/f.rs\n@@ -498,6 +498,8 @@\n line 498\n line 499\n line 500\n+new a\n+new b\n line 501\n line 502\n line 503\n"
+        );
+    }
+
+    #[test]
+    fn diff_replaces_in_place_and_keeps_reordered_duplicate_lines() {
+        let diff = format_simple_unified_diff("f", true, true, "a\nb\nc\n", "a\nB\nc\n");
+        assert_eq!(diff, "--- a/f\n+++ b/f\n@@ -1,3 +1,3 @@\n a\n-b\n+B\n c\n");
+        // The old set-membership diff printed no change at all for a swap.
+        let swap = format_simple_unified_diff("f", true, true, "x\ny\n", "y\nx\n");
+        assert_eq!(swap.matches('\n').count(), 2 + 1 + 3, "{swap}");
+        assert!(swap.contains("-x\n") || swap.contains("-y\n"), "{swap}");
+        assert!(swap.contains("+x\n") || swap.contains("+y\n"), "{swap}");
+    }
+
+    #[test]
+    fn diff_of_new_file_and_far_apart_changes() {
+        let created = format_simple_unified_diff("n", false, true, "", "one\ntwo\n");
+        assert_eq!(
+            created,
+            "--- /dev/null\n+++ b/n\n@@ -0,0 +1,2 @@\n+one\n+two\n"
+        );
+        let old: String = (1..=40).map(|n| format!("{n}\n")).collect();
+        let new = old
+            .replace("\n5\n", "\nfive\n")
+            .replace("\n35\n", "\nthirty-five\n");
+        let diff = format_simple_unified_diff("f", true, true, &old, &new);
+        assert_eq!(diff.matches("@@ -").count(), 2, "{diff}");
+        assert!(
+            diff.contains("@@ -2,7 +2,7 @@") && diff.contains("@@ -32,7 +32,7 @@"),
+            "{diff}"
+        );
+        assert_eq!(
+            format_simple_unified_diff("f", true, true, "same\n", "same\n"),
+            "--- a/f\n+++ b/f\n"
+        );
+    }
 
     #[test]
     fn materialized_cow_records_preimage_and_rolls_back_atomically() {
