@@ -282,6 +282,7 @@ Anything else is sent to the model.
 fn print_usage() {
     eprintln!(
         r#"usage:
+  keel                             terminal cockpit (same as `keel tui`) when run by hand
   keel [options] "prompt"          run one-shot agent turn
   keel run [options] "prompt"      explicit run command
   keel repl [options]              interactive multi-turn REPL
@@ -1860,6 +1861,22 @@ fn main() -> anyhow::Result<()> {
     if tui_mode {
         args.remove(0);
     }
+    // `keel` typed by hand with nothing else opens the cockpit, not the bare
+    // line REPL (still `keel repl` / `-i`). Pipes and scripts are unchanged.
+    let tui_mode = tui_mode || {
+        use std::io::IsTerminal;
+        args.is_empty()
+            && literal_tail.is_empty()
+            && !interactive
+            && !json_mode
+            && !acp_mode
+            && !dump_config
+            && resume_opt.is_none()
+            && handoff_opt.is_none()
+            && verify_cmd.is_none()
+            && std::io::stdin().is_terminal()
+            && std::io::stdout().is_terminal()
+    };
     let daemon_mode = args.first().map(String::as_str) == Some("daemon");
     if daemon_mode {
         args.remove(0);
@@ -1887,6 +1904,20 @@ fn main() -> anyhow::Result<()> {
     }) {
         eprintln!("error: {msg}\n\nrun `keel --help` for usage");
         std::process::exit(2);
+    }
+    // `keel desktop` typed by hand: ask before starting a model for one word.
+    if !any_mode && !interactive && literal_tail.is_empty() && !json_mode {
+        use std::io::IsTerminal;
+        if let Some(word) = args::lone_unknown_word(&args) {
+            if std::io::stdin().is_terminal() && std::io::stderr().is_terminal() {
+                eprint!("{}", args::lone_word_question(word));
+                let mut answer = String::new();
+                let _ = std::io::stdin().read_line(&mut answer);
+                if !matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
+                    std::process::exit(2);
+                }
+            }
+        }
     }
     args.extend(literal_tail);
     let mut prompt = args.join(" ");
