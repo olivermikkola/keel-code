@@ -1289,7 +1289,16 @@ impl Agent<'_> {
                 }
             }
         }
-        match self.approver.decide(call, tool.mutating()) {
+        // A shell command that can only read (grep, sed -n, git log, ...) needs
+        // no approval; everything else still asks.
+        let mutating = tool.mutating()
+            && !(call.name == "shell"
+                && call
+                    .args
+                    .get("command")
+                    .and_then(Value::as_str)
+                    .is_some_and(tools::is_read_only_shell));
+        match self.approver.decide(call, mutating) {
             Decision::Deny(why) => {
                 self.ctx.emit(&ToolDenied(call.clone()));
                 format!("denied: {why}")

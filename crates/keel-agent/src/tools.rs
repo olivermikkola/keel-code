@@ -1013,9 +1013,235 @@ impl Plugin for ReadOnlyToolsPlugin {
     }
 }
 
+/// True when a `shell` command can only read: every pipeline stage is a known
+/// read-only program, and nothing chains (`;` `&&` `||` `&`), redirects (`>` `<`),
+/// substitutes (`$(` backtick) or escapes. Such commands don't need approval;
+/// anything this can't prove read-only still asks. Deliberately strict: a
+/// false "no" costs one click, a false "yes" could run a write unasked.
+pub fn is_read_only_shell(command: &str) -> bool {
+    let Some(stages) = split_pipeline(command) else {
+        return false;
+    };
+    !stages.is_empty() && stages.iter().all(|words| read_only_stage(words))
+}
+
+/// Words of each `|` stage, or `None` if the command uses anything beyond plain
+/// words, quotes and single pipes.
+fn split_pipeline(command: &str) -> Option<Vec<Vec<String>>> {
+    let mut stages = vec![Vec::new()];
+    let mut word = String::new();
+    let mut in_word = false;
+    let mut chars = command.trim().chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\'' => {
+                in_word = true;
+                loop {
+                    match chars.next()? {
+                        '\'' => break,
+                        other => word.push(other),
+                    }
+                }
+            }
+            '"' => {
+                in_word = true;
+                loop {
+                    match chars.next()? {
+                        '"' => break,
+                        '`' | '\\' => return None,
+                        '$' if chars.peek() == Some(&'(') => return None,
+                        other => word.push(other),
+                    }
+                }
+            }
+            '|' => {
+                if chars.peek() == Some(&'|') {
+                    return None;
+                }
+                if in_word {
+                    stages.last_mut()?.push(std::mem::take(&mut word));
+                    in_word = false;
+                }
+                if stages.last()?.is_empty() {
+                    return None;
+                }
+                stages.push(Vec::new());
+            }
+            c if c == ' ' || c == '\t' => {
+                if in_word {
+                    stages.last_mut()?.push(std::mem::take(&mut word));
+                    in_word = false;
+                }
+            }
+            ';' | '&' | '>' | '<' | '`' | '$' | '(' | ')' | '\\' | '\n' | '\r' | '{' | '}' => {
+                return None
+            }
+            other => {
+                in_word = true;
+                word.push(other);
+            }
+        }
+    }
+    if in_word {
+        stages.last_mut()?.push(word);
+    }
+    if stages.iter().any(Vec::is_empty) {
+        return None;
+    }
+    Some(stages)
+}
+
+fn read_only_stage(words: &[String]) -> bool {
+    let Some((program, args)) = words.split_first() else {
+        return false;
+    };
+    let has = |flags: &[&str]| {
+        args.iter().any(|a| {
+            flags
+                .iter()
+                .any(|f| a == f || a.starts_with(&format!("{f}=")))
+        })
+    };
+    match program.as_str() {
+        "cat" | "head" | "wc" | "ls" | "pwd" | "echo" | "grep" | "egrep" | "fgrep" | "cut"
+        | "tr" | "nl" | "stat" | "du" | "df" | "basename" | "dirname" | "realpath" | "cmp"
+        | "comm" | "diff" | "true" | "which" | "printf" | "column" => true,
+        "tail" => !has(&["-f", "-F", "--follow"]),
+        // `file -C` compiles a magic file; `tree -o` writes its listing to a file.
+        "file" => !has(&["-C", "--compile"]),
+        "tree" => !args.iter().any(|a| a.starts_with("-o")),
+        "sort" => !has(&["-o", "--output"]) && !args.iter().any(|a| a.starts_with("-o")),
+        "uniq" => args.iter().all(|a| a.starts_with('-')),
+        "rg" => !has(&["--pre", "--hostname-bin", "--search-zip", "-z"]),
+        "find" => !has(&[
+            "-exec", "-execdir", "-ok", "-okdir", "-delete", "-fprint", "-fprint0", "-fprintf",
+            "-fls",
+        ]),
+        // Only `sed -n 'N,Mp'` style printing: no in-place edit, no w/e commands.
+        "sed" => {
+            let mut printing = false;
+            let mut scripts = 0;
+            for arg in args {
+                if arg == "-n" || arg == "--quiet" {
+                    printing = true;
+                } else if arg.starts_with('-') {
+                    return false;
+                } else if scripts == 0 {
+                    let script = arg.trim();
+                    let ok = script.strip_suffix('p').is_some_and(|range| {
+                        !range.is_empty()
+                            && range.split(',').all(|n| {
+                                n == "$" || (!n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
+                            })
+                    });
+                    if !ok {
+                        return false;
+                    }
+                    scripts += 1;
+                }
+            }
+            printing && scripts == 1
+        }
+        "git" => {
+            let Some((sub, rest)) = args.split_first() else {
+                return false;
+            };
+            let unsafe_flag = rest.iter().any(|a| {
+                a.starts_with("--output")
+                    || a == "--ext-diff"
+                    || a == "-O"
+                    || a.starts_with("--open-files-in-pager")
+                    || a.starts_with("--exec")
+            });
+            if unsafe_flag {
+                return false;
+            }
+            match sub.as_str() {
+                "status" | "log" | "diff" | "show" | "blame" | "ls-files" | "grep"
+                | "rev-parse" | "describe" | "shortlog" => true,
+                "branch" => rest.iter().all(|a| {
+                    matches!(
+                        a.as_str(),
+                        "-a" | "-r" | "-v" | "-vv" | "--list" | "--show-current"
+                    )
+                }),
+                _ => false,
+            }
+        }
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn read_only_shell_commands_are_recognised() {
+        // Commands Qwen4 ran in a real Keel Desktop session, each of which asked.
+        for ok in [
+            r#"grep -n "set_external_url" -r src-tauri crates --include='*.rs'"#,
+            "sed -n '1100,1230p' src-tauri/src/commands.rs",
+            r#"grep -n "mod tests" crates/keel-core/src/runtime.rs"#,
+            "git status",
+            "git log --oneline -5",
+            "git diff HEAD~1 -- src",
+            "ls -la crates | head -20",
+            "find . -name '*.rs' | wc -l",
+            "rg -n 'fn main' src",
+            "cat Cargo.toml | grep version",
+            "sort file.txt | uniq -c",
+        ] {
+            assert!(is_read_only_shell(ok), "{ok}");
+        }
+    }
+
+    #[test]
+    fn anything_that_could_write_or_run_more_still_asks() {
+        for no in [
+            "grep x a > out.txt",
+            "cat a >> b",
+            "grep x a; rm -rf /",
+            "ls && rm a",
+            "ls || touch a",
+            "ls & rm a",
+            "echo $(rm a)",
+            "echo `rm a`",
+            r#"echo "$(rm a)""#,
+            "find . -name a -delete",
+            "find . -exec rm {} ;",
+            "sed -i 's/a/b/' f",
+            "sed -n 'w out' f",
+            "sed -n '1p;w out' f",
+            "sed 's/a/b/' f",
+            "sort -o out in",
+            "sort -oout in",
+            "file -C -m magic",
+            "tree -o listing.txt",
+            "uniq in out",
+            "rg --pre ./evil x",
+            "git -c core.pager=sh log",
+            "git commit -m x",
+            "git branch -D main",
+            "git checkout .",
+            "git diff --output=out",
+            "git diff --ext-diff",
+            "tail -f log",
+            "FOO=1 grep x",
+            "xargs rm",
+            "awk '{print > \"f\"}' a",
+            "python3 -c 'print(1)'",
+            "rm -rf build",
+            "cat a | sh",
+            "cat a |",
+            "| cat",
+            "grep 'unterminated",
+            "cat a\nrm b",
+            "",
+        ] {
+            assert!(!is_read_only_shell(no), "{no:?}");
+        }
+    }
 
     #[test]
     fn confine_rejects_escapes() {
