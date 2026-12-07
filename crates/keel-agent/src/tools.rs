@@ -1102,17 +1102,26 @@ fn read_only_stage(words: &[String]) -> bool {
                 .any(|f| a == f || a.starts_with(&format!("{f}=")))
         })
     };
+    // Short-flag cluster check: catches bundled forms like `sort -uo out`,
+    // `tail -nf`, `tree -ao out`, `file -mC`, `rg -iz`. Stops at `--`.
+    let has_short = |shorts: &[char]| {
+        args.iter().take_while(|a| a.as_str() != "--").any(|a| {
+            a.strip_prefix('-').is_some_and(|rest| {
+                !rest.starts_with('-') && rest.chars().any(|c| shorts.contains(&c))
+            })
+        })
+    };
     match program.as_str() {
         "cat" | "head" | "wc" | "ls" | "pwd" | "echo" | "grep" | "egrep" | "fgrep" | "cut"
         | "tr" | "nl" | "stat" | "du" | "df" | "basename" | "dirname" | "realpath" | "cmp"
         | "comm" | "diff" | "true" | "which" | "printf" | "column" => true,
-        "tail" => !has(&["-f", "-F", "--follow"]),
+        "tail" => !has(&["--follow"]) && !has_short(&['f', 'F']),
         // `file -C` compiles a magic file; `tree -o` writes its listing to a file.
-        "file" => !has(&["-C", "--compile"]),
-        "tree" => !args.iter().any(|a| a.starts_with("-o")),
-        "sort" => !has(&["-o", "--output"]) && !args.iter().any(|a| a.starts_with("-o")),
+        "file" => !has(&["--compile"]) && !has_short(&['C']),
+        "tree" => !has_short(&['o']),
+        "sort" => !has(&["--output", "--compress-program"]) && !has_short(&['o']),
         "uniq" => args.iter().all(|a| a.starts_with('-')),
-        "rg" => !has(&["--pre", "--hostname-bin", "--search-zip", "-z"]),
+        "rg" => !has(&["--pre", "--hostname-bin", "--search-zip"]) && !has_short(&['z']),
         "find" => !has(&[
             "-exec", "-execdir", "-ok", "-okdir", "-delete", "-fprint", "-fprint0", "-fprintf",
             "-fls",
@@ -1191,6 +1200,9 @@ mod tests {
             "rg -n 'fn main' src",
             "cat Cargo.toml | grep version",
             "sort file.txt | uniq -c",
+            "sort -rn file.txt",
+            "tail -n 20 log.txt",
+            "tail -- -f.txt",
         ] {
             assert!(is_read_only_shell(ok), "{ok}");
         }
@@ -1216,10 +1228,16 @@ mod tests {
             "sed 's/a/b/' f",
             "sort -o out in",
             "sort -oout in",
+            "sort -uo out in",
+            "sort --compress-program=sh in",
+            "sort --compress-program sh in",
             "file -C -m magic",
+            "file -mC magic",
             "tree -o listing.txt",
+            "tree -ao listing.txt",
             "uniq in out",
             "rg --pre ./evil x",
+            "rg -iz pattern",
             "git -c core.pager=sh log",
             "git commit -m x",
             "git branch -D main",
@@ -1227,6 +1245,8 @@ mod tests {
             "git diff --output=out",
             "git diff --ext-diff",
             "tail -f log",
+            "tail -nf 10 log",
+            "tail -n10F log",
             "FOO=1 grep x",
             "xargs rm",
             "awk '{print > \"f\"}' a",
