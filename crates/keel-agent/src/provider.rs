@@ -193,6 +193,9 @@ pub fn strip_think_tags(mut s: &str) -> String {
         }
     }
     out.push_str(s);
+    while let Some((idx, len)) = find_close_think_tag(&out) {
+        out.drain(..idx + len);
+    }
     out.trim().to_string()
 }
 
@@ -245,6 +248,7 @@ fn partial_open_think_tag_len(s: &str) -> usize {
 fn partial_close_think_tag_len(s: &str) -> usize {
     for prefix in [
         "</thought",
+        "</though",
         "</thoug",
         "</thou",
         "</tho",
@@ -381,28 +385,47 @@ impl StreamAcc {
                         out.push(Chunk::Reasoning(std::mem::take(&mut text_buf)));
                     }
                 }
-            } else if let Some((idx, len)) = find_open_think_tag(&text_buf) {
-                let content_piece = &text_buf[..idx];
-                if !content_piece.is_empty() {
-                    self.text.push_str(content_piece);
-                    out.push(Chunk::Text(content_piece.into()));
-                }
-                self.in_think = true;
-                text_buf = text_buf[idx + len..].to_string();
             } else {
-                let suffix_len = partial_open_think_tag_len(&text_buf);
-                if suffix_len > 0 {
-                    let safe_len = text_buf.len() - suffix_len;
-                    if safe_len > 0 {
-                        let piece = &text_buf[..safe_len];
-                        self.text.push_str(piece);
-                        out.push(Chunk::Text(piece.into()));
+                let open = find_open_think_tag(&text_buf);
+                let close = find_close_think_tag(&text_buf);
+                let stray_close_first = match (open, close) {
+                    (Some((oi, _)), Some((ci, _))) => ci < oi,
+                    (None, Some(_)) => true,
+                    _ => false,
+                };
+                if stray_close_first {
+                    let (idx, len) = close.unwrap();
+                    let leaked = &text_buf[..idx];
+                    if !leaked.is_empty() {
+                        out.push(Chunk::Reasoning(leaked.into()));
                     }
-                    self.pending_tag = text_buf[safe_len..].to_string();
-                    break;
+                    // Discard any leaked reasoning accumulated before the stray </think>.
+                    self.text.clear();
+                    text_buf = text_buf[idx + len..].to_string();
+                } else if let Some((idx, len)) = open {
+                    let content_piece = &text_buf[..idx];
+                    if !content_piece.is_empty() {
+                        self.text.push_str(content_piece);
+                        out.push(Chunk::Text(content_piece.into()));
+                    }
+                    self.in_think = true;
+                    text_buf = text_buf[idx + len..].to_string();
                 } else {
-                    self.text.push_str(&text_buf);
-                    out.push(Chunk::Text(std::mem::take(&mut text_buf)));
+                    let suffix_len = partial_open_think_tag_len(&text_buf)
+                        .max(partial_close_think_tag_len(&text_buf));
+                    if suffix_len > 0 {
+                        let safe_len = text_buf.len() - suffix_len;
+                        if safe_len > 0 {
+                            let piece = &text_buf[..safe_len];
+                            self.text.push_str(piece);
+                            out.push(Chunk::Text(piece.into()));
+                        }
+                        self.pending_tag = text_buf[safe_len..].to_string();
+                        break;
+                    } else {
+                        self.text.push_str(&text_buf);
+                        out.push(Chunk::Text(std::mem::take(&mut text_buf)));
+                    }
                 }
             }
         }

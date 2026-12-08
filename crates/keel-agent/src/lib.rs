@@ -751,39 +751,84 @@ impl Agent<'_> {
                 .unwrap_or(true)
         };
 
-        // 1. XML-style tool calls: <tool_call>, <function_call>
+        // 1. XML-style tool calls: <tool_call>, <function_call> (skipped inside Markdown code fences)
         for (open_tag, close_tag) in [
             ("<tool_call>", "</tool_call>"),
             ("<function_call>", "</function_call>"),
         ] {
             let mut search_from = 0;
+            let mut fences = fenced_code_ranges(&cleaned);
             while let Some(rel_start) = cleaned[search_from..].find(open_tag) {
                 let start = search_from + rel_start;
+                if in_byte_ranges(start, &fences) {
+                    search_from = start + open_tag.len();
+                    continue;
+                }
                 let after = &cleaned[start + open_tag.len()..];
                 let Some(end) = after.find(close_tag) else {
+                    if open_tag == "<tool_call>" {
+                        let name = peek_xml_function_name(after).unwrap_or_default();
+                        out.push(ToolCall {
+                            id: format!("fallback-{}", out.len() + 1),
+                            name,
+                            args: serde_json::json!({
+                                "__keel_parse_error": "unclosed_tag: missing </tool_call>",
+                            }),
+                        });
+                        cleaned.truncate(start);
+                    }
                     break;
                 };
                 let inner = after[..end].trim();
                 let mut matched = false;
-                if let Ok(v) = serde_json::from_str::<Value>(inner) {
-                    if let Some(name) = v
-                        .get("name")
-                        .or_else(|| v.get("tool"))
-                        .and_then(|v| v.as_str())
-                        .filter(|name| is_allowed(name))
-                    {
-                        let args = extract_fallback_args(&v);
-                        out.push(ToolCall {
-                            id: format!("fallback-{}", out.len() + 1),
-                            name: name.to_string(),
-                            args,
-                        });
-                        matched = true;
+                if open_tag == "<tool_call>" {
+                    match parse_xml_function_tool_call(inner) {
+                        Ok(Some((name, args))) => {
+                            if is_allowed(&name) {
+                                out.push(ToolCall {
+                                    id: format!("fallback-{}", out.len() + 1),
+                                    name,
+                                    args,
+                                });
+                                matched = true;
+                            }
+                        }
+                        Err(err) => {
+                            let name = peek_xml_function_name(inner).unwrap_or_default();
+                            out.push(ToolCall {
+                                id: format!("fallback-{}", out.len() + 1),
+                                name,
+                                args: serde_json::json!({
+                                    "__keel_parse_error": err,
+                                }),
+                            });
+                            matched = true;
+                        }
+                        Ok(None) => {}
+                    }
+                }
+                if !matched {
+                    if let Ok(v) = serde_json::from_str::<Value>(inner) {
+                        if let Some(name) = v
+                            .get("name")
+                            .or_else(|| v.get("tool"))
+                            .and_then(|v| v.as_str())
+                            .filter(|name| is_allowed(name))
+                        {
+                            let args = extract_fallback_args(&v);
+                            out.push(ToolCall {
+                                id: format!("fallback-{}", out.len() + 1),
+                                name: name.to_string(),
+                                args,
+                            });
+                            matched = true;
+                        }
                     }
                 }
                 let total_len = open_tag.len() + end + close_tag.len();
                 if matched {
                     cleaned.replace_range(start..start + total_len, "");
+                    fences = fenced_code_ranges(&cleaned);
                     search_from = start;
                 } else {
                     search_from = start + total_len;
@@ -1374,6 +1419,106 @@ impl Agent<'_> {
             }
         }
     }
+}
+
+fn fenced_code_ranges(text: &str) -> Vec<(usize, usize)> {
+    let mut ranges = Vec::new();
+    let mut open: Option<(usize, char, usize)> = None;
+    let mut offset = 0;
+    for line in text.split_inclusive('\n') {
+        let trimmed = line.trim_start_matches(' ');
+        let first = trimmed.chars().next();
+        if let Some((start, fence_ch, fence_len)) = open {
+            if first == Some(fence_ch) {
+                let count = trimmed.chars().take_while(|&c| c == fence_ch).count();
+                if count >= fence_len && trimmed[count..].trim().is_empty() {
+                    ranges.push((start, offset + line.len()));
+                    open = None;
+                }
+            }
+        } else if matches!(first, Some('`') | Some('~')) {
+            let ch = first.unwrap();
+            let count = trimmed.chars().take_while(|&c| c == ch).count();
+            if count >= 3 {
+                open = Some((offset, ch, count));
+            }
+        }
+        offset += line.len();
+    }
+    if let Some((start, _, _)) = open {
+        ranges.push((start, text.len()));
+    }
+    ranges
+}
+
+fn in_byte_ranges(pos: usize, ranges: &[(usize, usize)]) -> bool {
+    ranges.iter().any(|&(s, e)| pos >= s && pos < e)
+}
+
+fn is_valid_xml_ident(s: &str) -> bool {
+    let mut chars = s.chars();
+    matches!(chars.next(), Some(c) if c.is_ascii_alphabetic() || c == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
+}
+
+fn peek_xml_function_name(s: &str) -> Option<String> {
+    let idx = s.find("<function=")?;
+    let rest = &s[idx + "<function=".len()..];
+    let end = rest.find('>')?;
+    let name = rest[..end].trim();
+    is_valid_xml_ident(name).then(|| name.to_string())
+}
+
+fn unwrap_single_edge_newline(s: &str) -> &str {
+    let s = s
+        .strip_prefix("\r\n")
+        .or_else(|| s.strip_prefix('\n'))
+        .unwrap_or(s);
+    s.strip_suffix("\r\n")
+        .or_else(|| s.strip_suffix('\n'))
+        .unwrap_or(s)
+}
+
+/// Parses `<function=NAME><parameter=KEY>VALUE</parameter>...</function>` inside `<tool_call>`.
+/// Returns `Ok(None)` when `inner` does not start with `<function=`.
+fn parse_xml_function_tool_call(inner: &str) -> Result<Option<(String, Value)>, String> {
+    let trimmed = inner.trim();
+    let Some(after_open) = trimmed.strip_prefix("<function=") else {
+        return Ok(None);
+    };
+    let Some(name_end) = after_open.find('>') else {
+        return Err("unclosed_tag: missing '>' in <function=...>".into());
+    };
+    let name = after_open[..name_end].trim();
+    if !is_valid_xml_ident(name) {
+        return Err(format!("malformed_call: invalid function name `{name}`"));
+    }
+    let after_header = &after_open[name_end + 1..];
+    let Some(fn_close) = after_header.rfind("</function>") else {
+        return Err("unclosed_tag: missing </function>".into());
+    };
+    let mut body = after_header[..fn_close].trim();
+    let mut args = serde_json::Map::new();
+    while !body.is_empty() {
+        let Some(after_param) = body.strip_prefix("<parameter=") else {
+            return Err("malformed_call: expected <parameter=...> inside <function>".into());
+        };
+        let Some(key_end) = after_param.find('>') else {
+            return Err("unclosed_tag: missing '>' in <parameter=...>".into());
+        };
+        let key = after_param[..key_end].trim();
+        if !is_valid_xml_ident(key) {
+            return Err(format!("malformed_call: invalid parameter name `{key}`"));
+        }
+        let val_rest = &after_param[key_end + 1..];
+        let Some(val_end) = val_rest.find("</parameter>") else {
+            return Err(format!("unclosed_tag: missing </parameter> for `{key}`"));
+        };
+        let val = unwrap_single_edge_newline(&val_rest[..val_end]);
+        args.insert(key.to_string(), Value::String(val.to_string()));
+        body = val_rest[val_end + "</parameter>".len()..].trim();
+    }
+    Ok(Some((name.to_string(), Value::Object(args))))
 }
 
 fn extract_fallback_args(v: &Value) -> Value {
