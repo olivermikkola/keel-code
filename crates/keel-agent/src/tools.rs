@@ -1048,8 +1048,8 @@ fn split_pipeline(command: &str) -> Option<Vec<Vec<String>>> {
                 loop {
                     match chars.next()? {
                         '"' => break,
-                        '`' | '\\' => return None,
-                        '$' if chars.peek() == Some(&'(') => return None,
+                        '`' | '\\' | '$' => return None,
+                        c if c.is_control() => return None,
                         other => word.push(other),
                     }
                 }
@@ -1076,6 +1076,7 @@ fn split_pipeline(command: &str) -> Option<Vec<Vec<String>>> {
             ';' | '&' | '>' | '<' | '`' | '$' | '(' | ')' | '\\' | '\n' | '\r' | '{' | '}' => {
                 return None
             }
+            c if c.is_control() => return None,
             other => {
                 in_word = true;
                 word.push(other);
@@ -1118,8 +1119,11 @@ fn read_only_stage(words: &[String]) -> bool {
         "tail" => !has(&["--follow"]) && !has_short(&['f', 'F']),
         // `file -C` compiles a magic file; `tree -o` writes its listing to a file.
         "file" => !has(&["--compile"]) && !has_short(&['C']),
-        "tree" => !has_short(&['o']),
-        "sort" => !has(&["--output", "--compress-program"]) && !has_short(&['o']),
+        "tree" => !has(&["--output"]) && !has_short(&['o']),
+        "sort" => {
+            !has(&["--output", "--compress-program", "--temporary-directory"])
+                && !has_short(&['o', 'T'])
+        }
         "uniq" => args.iter().all(|a| a.starts_with('-')),
         "rg" => !has(&["--pre", "--hostname-bin", "--search-zip"]) && !has_short(&['z']),
         "find" => !has(&[
@@ -1155,10 +1159,13 @@ fn read_only_stage(words: &[String]) -> bool {
             let Some((sub, rest)) = args.split_first() else {
                 return false;
             };
-            let unsafe_flag = rest.iter().any(|a| {
+            let unsafe_flag = rest.iter().take_while(|a| a.as_str() != "--").any(|a| {
                 a.starts_with("--output")
                     || a == "--ext-diff"
-                    || a == "-O"
+                    || a == "--textconv"
+                    || a.starts_with("-O")
+                    || a.strip_prefix('-')
+                        .is_some_and(|s| !s.starts_with('-') && s.chars().any(|c| c == 'O'))
                     || a.starts_with("--open-files-in-pager")
                     || a.starts_with("--exec")
             });
@@ -1203,6 +1210,9 @@ mod tests {
             "sort -rn file.txt",
             "tail -n 20 log.txt",
             "tail -- -f.txt",
+            "sed -n '1,$p' Cargo.toml",
+            "grep -n '$HOME' README.md",
+            "git log -p -n 2",
         ] {
             assert!(is_read_only_shell(ok), "{ok}");
         }
@@ -1220,8 +1230,13 @@ mod tests {
             "echo $(rm a)",
             "echo `rm a`",
             r#"echo "$(rm a)""#,
+            r#"echo "$OPENAI_API_KEY""#,
+            r#"printf "%s" "${GITHUB_TOKEN}""#,
+            r#"echo "$((1+1))""#,
             "find . -name a -delete",
             "find . -exec rm {} ;",
+            "find . -ok rm {} +",
+            "find . -fprint out.txt",
             "sed -i 's/a/b/' f",
             "sed -n 'w out' f",
             "sed -n '1p;w out' f",
@@ -1229,14 +1244,18 @@ mod tests {
             "sort -o out in",
             "sort -oout in",
             "sort -uo out in",
+            "sort -T /tmp/x in",
+            "sort --temporary-directory=/tmp/x in",
             "sort --compress-program=sh in",
             "sort --compress-program sh in",
             "file -C -m magic",
             "file -mC magic",
             "tree -o listing.txt",
             "tree -ao listing.txt",
+            "tree --output=listing.txt",
             "uniq in out",
             "rg --pre ./evil x",
+            "rg --hostname-bin=sh x",
             "rg -iz pattern",
             "git -c core.pager=sh log",
             "git commit -m x",
@@ -1244,6 +1263,12 @@ mod tests {
             "git checkout .",
             "git diff --output=out",
             "git diff --ext-diff",
+            "git show --textconv HEAD:README.md",
+            "git grep -O sh foo",
+            "git grep -Osh foo",
+            "git grep -nOsh foo",
+            "git grep --open-files-in-pager=sh foo",
+            "ls\0",
             "tail -f log",
             "tail -nf 10 log",
             "tail -n10F log",
