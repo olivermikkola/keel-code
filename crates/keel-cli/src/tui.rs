@@ -41,7 +41,12 @@ const DIFF_DEL_BG: Color = Color::Rgb(45, 20, 26);
 const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 const POLL: Duration = Duration::from_millis(60);
 
-const SLASH_COMMANDS: [(&str, PaletteAction, &str); 9] = [
+const SLASH_COMMANDS: [(&str, PaletteAction, &str); 10] = [
+    (
+        "/project",
+        PaletteAction::SwitchProject,
+        "choose project folder",
+    ),
     ("/new", PaletteAction::NewSession, "start a fresh session"),
     (
         "/model",
@@ -118,6 +123,7 @@ const KNOWN_MODELS: [(&str, &str, &str); 7] = [
 #[derive(Default)]
 pub struct Config {
     pub root: PathBuf,
+    pub needs_project_pick: bool,
     pub model: String,
     pub base_url: String,
     pub api_key: Option<String>,
@@ -142,6 +148,7 @@ enum Focus {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PaletteAction {
+    SwitchProject,
     NewSession,
     ToggleLogbook,
     SearchSessions,
@@ -156,7 +163,8 @@ enum PaletteAction {
 }
 
 impl PaletteAction {
-    const ALL: [PaletteAction; 11] = [
+    const ALL: [PaletteAction; 12] = [
+        PaletteAction::SwitchProject,
         PaletteAction::NewSession,
         PaletteAction::ToggleLogbook,
         PaletteAction::SearchSessions,
@@ -172,6 +180,7 @@ impl PaletteAction {
 
     fn label(self) -> &'static str {
         match self {
+            Self::SwitchProject => "Switch project",
             Self::NewSession => "New wake",
             Self::ToggleLogbook => "Toggle log book",
             Self::SearchSessions => "Search log book",
@@ -188,6 +197,7 @@ impl PaletteAction {
 
     fn hint(self) -> &'static str {
         match self {
+            Self::SwitchProject => "choose which project folder to work in",
             Self::NewSession => "start a fresh session log",
             Self::ToggleLogbook => "show or hide past sessions drawer",
             Self::SearchSessions => "filter the log book by title",
@@ -210,6 +220,15 @@ struct PaletteState {
 
 struct ModelPickerState {
     selected: usize,
+}
+
+struct ProjectPickerState {
+    home: PathBuf,
+    all: Vec<PathBuf>,
+    query: String,
+    selected: usize,
+    offset: usize,
+    list_area: Rect,
 }
 
 struct ApprovalPrompt {
@@ -323,6 +342,7 @@ struct App {
     diff_scroll: usize,
     palette: Option<PaletteState>,
     model_picker: Option<ModelPickerState>,
+    project_picker: Option<ProjectPickerState>,
     search_active: bool,
     search_query: String,
     last_stats: Option<TurnStats>,
@@ -344,7 +364,8 @@ impl App {
     fn new(config: Config) -> Self {
         let model = config.model.clone();
         let base_url = config.base_url.clone();
-        Self {
+        let needs_pick = config.needs_project_pick;
+        let mut app = Self {
             config,
             sessions: Vec::new(),
             session_idx: 0,
@@ -381,6 +402,7 @@ impl App {
             diff_scroll: 0,
             palette: None,
             model_picker: None,
+            project_picker: None,
             search_active: false,
             search_query: String::new(),
             last_stats: None,
@@ -390,7 +412,11 @@ impl App {
             animation: 0,
             quit: false,
             rx: None,
+        };
+        if needs_pick {
+            app.open_project_picker();
         }
+        app
     }
 
     fn scan_sessions(&mut self) {
@@ -470,6 +496,12 @@ impl App {
 
     fn start_turn(&mut self, prompt: String) {
         if prompt.trim().is_empty() || self.running {
+            return;
+        }
+        if self.config.needs_project_pick {
+            self.pending_prompts.push(prompt);
+            self.open_project_picker();
+            self.status = "Pick a project first".to_string();
             return;
         }
         let log = self.log_path();
@@ -900,6 +932,10 @@ impl App {
             self.handle_model_picker_key(key);
             return;
         }
+        if self.project_picker.is_some() {
+            self.handle_project_picker_key(key);
+            return;
+        }
         if key.code == KeyCode::Char('p') && key.modifiers.contains(KeyModifiers::CONTROL) {
             self.palette = Some(PaletteState {
                 query: String::new(),
@@ -994,6 +1030,7 @@ impl App {
                 KeyCode::Char('?') => self.show_help = true,
                 KeyCode::Char('D') => self.open_diff(),
                 KeyCode::Char('m') => self.open_model_picker(),
+                KeyCode::Char('p') => self.open_project_picker(),
                 KeyCode::Char(':') => {
                     self.palette = Some(PaletteState {
                         query: String::new(),
@@ -1024,6 +1061,7 @@ impl App {
                 KeyCode::Char('d') => self.show_details = !self.show_details,
                 KeyCode::Char('D') => self.open_diff(),
                 KeyCode::Char('m') => self.open_model_picker(),
+                KeyCode::Char('p') => self.open_project_picker(),
                 KeyCode::Char('?') => self.show_help = true,
                 KeyCode::Char(':') => {
                     self.palette = Some(PaletteState {
@@ -1123,6 +1161,28 @@ impl App {
 
     fn handle_mouse(&mut self, mouse: MouseEvent) {
         let (col, row) = (mouse.column, mouse.row);
+        if let Some(picker) = self.project_picker.as_mut() {
+            let shown = filter_folders(&picker.all, &picker.query, &picker.home);
+            match mouse.kind {
+                MouseEventKind::ScrollUp => {
+                    picker.selected = picker.selected.saturating_sub(1);
+                }
+                MouseEventKind::ScrollDown if !shown.is_empty() => {
+                    picker.selected = (picker.selected + 1).min(shown.len() - 1);
+                }
+                MouseEventKind::Down(MouseButton::Left) => {
+                    if let Some(idx) =
+                        clicked_row(picker.list_area, picker.offset, shown.len(), col, row)
+                    {
+                        if let Some(picked) = shown.get(idx).cloned() {
+                            self.choose_project(picked);
+                        }
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
         match mouse.kind {
             MouseEventKind::ScrollUp => {
                 if self.show_diff {
@@ -1148,6 +1208,7 @@ impl App {
                     || self.show_help
                     || self.palette.is_some()
                     || self.model_picker.is_some()
+                    || self.project_picker.is_some()
                     || self.show_diff
                 {
                     return;
@@ -1212,6 +1273,88 @@ impl App {
             Err(error) => {
                 self.diff_error = Some(format!("cannot run git diff: {error}"));
             }
+        }
+    }
+
+    fn open_project_picker(&mut self) {
+        let home = std::env::var_os("HOME")
+            .and_then(|h| std::fs::canonicalize(h).ok())
+            .unwrap_or_else(|| PathBuf::from("/"));
+        let all = project_folders(&home);
+        self.project_picker = Some(ProjectPickerState {
+            home,
+            all,
+            query: String::new(),
+            selected: 0,
+            offset: 0,
+            list_area: Rect::default(),
+        });
+    }
+
+    fn choose_project(&mut self, picked: PathBuf) {
+        let home = self
+            .project_picker
+            .as_ref()
+            .map(|p| p.home.clone())
+            .or_else(|| std::env::var_os("HOME").and_then(|h| std::fs::canonicalize(h).ok()));
+        let canonical = std::fs::canonicalize(&picked).unwrap_or(picked);
+        if canonical == Path::new("/") || home.as_deref() == Some(canonical.as_path()) {
+            self.error = Some("Pick a project folder, not home or /".to_string());
+            return;
+        }
+        if let Some(home) = &home {
+            remember_workspace(home, &canonical);
+        }
+        let _ = std::env::set_current_dir(&canonical);
+        self.config.root = canonical.clone();
+        self.config.needs_project_pick = false;
+        self.project_picker = None;
+        self.error = None;
+        self.focus = Focus::Composer;
+        self.status = format!("Project: {}", canonical.display());
+        if !self.pending_prompts.is_empty() && !self.running {
+            let next = self.pending_prompts.remove(0);
+            self.start_turn(next);
+        }
+    }
+
+    fn handle_project_picker_key(&mut self, key: KeyEvent) {
+        let Some(picker) = self.project_picker.as_mut() else {
+            return;
+        };
+        let shown = filter_folders(&picker.all, &picker.query, &picker.home);
+        match key.code {
+            KeyCode::Esc => {
+                if self.config.needs_project_pick {
+                    self.quit = true;
+                } else {
+                    self.project_picker = None;
+                }
+            }
+            KeyCode::Up => {
+                picker.selected = picker.selected.saturating_sub(1);
+            }
+            KeyCode::Down if !shown.is_empty() => {
+                picker.selected = (picker.selected + 1).min(shown.len() - 1);
+            }
+            KeyCode::Enter => {
+                let idx = picker.selected.min(shown.len().saturating_sub(1));
+                if let Some(picked) = shown.get(idx).cloned() {
+                    self.choose_project(picked);
+                }
+            }
+            KeyCode::Backspace => {
+                picker.query.pop();
+                picker.selected = 0;
+            }
+            KeyCode::Char(c)
+                if !key.modifiers.contains(KeyModifiers::CONTROL)
+                    && !key.modifiers.contains(KeyModifiers::ALT) =>
+            {
+                picker.query.push(c);
+                picker.selected = 0;
+            }
+            _ => {}
         }
     }
 
@@ -1330,6 +1473,7 @@ impl App {
 
     fn execute_palette_action(&mut self, action: PaletteAction) {
         match action {
+            PaletteAction::SwitchProject => self.open_project_picker(),
             PaletteAction::NewSession => self.new_session(),
             PaletteAction::ToggleLogbook => self.toggle_logbook(),
             PaletteAction::SearchSessions => {
@@ -1408,6 +1552,8 @@ impl App {
             self.render_palette(frame, area);
         } else if self.model_picker.is_some() {
             self.render_model_picker(frame, area);
+        } else if self.project_picker.is_some() {
+            self.render_project_picker(frame, area);
         } else if self.show_diff {
             self.render_diff(frame, area);
         }
@@ -2303,6 +2449,109 @@ impl App {
                 .block(block)
                 .wrap(Wrap { trim: false }),
             box_area,
+        );
+    }
+
+    fn render_project_picker(&mut self, frame: &mut Frame, area: Rect) {
+        let Some(picker) = self.project_picker.as_mut() else {
+            return;
+        };
+        let shown = filter_folders(&picker.all, &picker.query, &picker.home);
+        if !shown.is_empty() {
+            picker.selected = picker.selected.min(shown.len() - 1);
+        } else {
+            picker.selected = 0;
+        }
+        let vertical = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Fill(1),
+                Constraint::Length(22.min(area.height)),
+                Constraint::Fill(1),
+            ])
+            .split(area);
+        let horizontal = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([
+                Constraint::Fill(1),
+                Constraint::Length(82.min(area.width)),
+                Constraint::Fill(1),
+            ])
+            .split(vertical[1]);
+        let box_area = horizontal[1];
+        frame.render_widget(Clear, box_area);
+
+        let block = modal_block(" Choose project ", JADE_BRIGHT);
+        let inner = block.inner(box_area);
+        frame.render_widget(block, box_area);
+
+        let rows = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Length(2),
+                Constraint::Min(3),
+                Constraint::Length(1),
+            ])
+            .split(inner);
+        let search_line = Line::from(vec![
+            Span::styled("❯ ", Style::new().fg(JADE_BRIGHT).bold()),
+            if picker.query.is_empty() {
+                Span::styled("Filter projects or type a path…", Style::new().fg(MUTED))
+            } else {
+                Span::styled(picker.query.clone(), Style::new().fg(FOAM))
+            },
+        ]);
+        frame.render_widget(Paragraph::new(search_line), rows[0]);
+
+        picker.list_area = rows[1];
+        let max_rows = (rows[1].height as usize).max(1);
+        if picker.selected < picker.offset {
+            picker.offset = picker.selected;
+        } else if picker.selected >= picker.offset + max_rows {
+            picker.offset = picker.selected + 1 - max_rows;
+        }
+        let mut lines = Vec::new();
+        if shown.is_empty() {
+            lines.push(Line::from(Span::styled(
+                "No matching folders. Type any path to open it.",
+                Style::new().fg(MUTED),
+            )));
+        } else {
+            for (idx, path) in shown.iter().enumerate().skip(picker.offset).take(max_rows) {
+                let is_sel = idx == picker.selected;
+                let bg = if is_sel { SURFACE_RAISED } else { SURFACE };
+                let name = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| path.display().to_string());
+                lines.push(Line::from(vec![
+                    Span::styled(
+                        if is_sel { "▸ " } else { "  " },
+                        Style::new().fg(JADE_BRIGHT).bg(bg),
+                    ),
+                    Span::styled(
+                        format!("{:<24} ", truncate(&name, 24)),
+                        Style::new()
+                            .fg(if is_sel { FOAM } else { MUTED })
+                            .bg(bg)
+                            .bold(),
+                    ),
+                    Span::styled(
+                        truncate(&tilde(path, &picker.home), 42),
+                        Style::new().fg(MUTED).bg(bg),
+                    ),
+                ]));
+            }
+        }
+        frame.render_widget(Paragraph::new(Text::from(lines)), rows[1]);
+        let hint = if self.config.needs_project_pick {
+            "↑/↓ or click · Enter open · Esc quit"
+        } else {
+            "↑/↓ or click · Enter switch · Esc close"
+        };
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(hint, Style::new().fg(MUTED)))),
+            rows[2],
         );
     }
 }
@@ -3273,5 +3522,40 @@ mod tests {
         });
         assert_eq!(app.message_scroll, 7);
         assert!(!app.auto_scroll);
+    }
+
+    #[test]
+    fn opens_project_picker_in_menu_and_switches_root() {
+        let dir = std::env::temp_dir().join(format!("keel-proj-pick-{}", std::process::id()));
+        let alpha = dir.join("Projects").join("alpha");
+        std::fs::create_dir_all(&alpha).unwrap();
+        let mut app = App::new(Config {
+            root: dir.clone(),
+            needs_project_pick: true,
+            model: "bonsai-9b".into(),
+            base_url: "http://127.0.0.1:8080/v1".into(),
+            ..Default::default()
+        });
+        assert!(app.project_picker.is_some());
+        if let Some(picker) = app.project_picker.as_mut() {
+            picker.home = dir.clone();
+            picker.all = vec![alpha.clone()];
+        }
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 28)).unwrap();
+        term.draw(|f| app.render(f)).unwrap();
+        let screen: String = term
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(screen.contains("Choose project") && screen.contains("alpha"));
+
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(app.project_picker.is_none());
+        assert!(!app.config.needs_project_pick);
+        assert_eq!(app.config.root, std::fs::canonicalize(&alpha).unwrap());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

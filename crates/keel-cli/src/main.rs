@@ -1940,8 +1940,19 @@ fn main() -> anyhow::Result<()> {
     args.extend(literal_tail);
     let mut prompt = args.join(" ");
 
+    let mut needs_project_pick = false;
     let root = if bench_mode {
         std::env::temp_dir()
+    } else if tui_mode && root_opt.is_none() {
+        let cwd = std::env::current_dir()?;
+        let home = std::env::var_os("HOME").and_then(|h| std::fs::canonicalize(h).ok());
+        let refused = cwd == std::path::Path::new("/") || Some(cwd.as_path()) == home.as_deref();
+        if refused {
+            needs_project_pick = true;
+            cwd
+        } else {
+            workspace_root(None)?
+        }
     } else {
         workspace_root(root_opt).inspect_err(|error| {
             if json_mode {
@@ -1952,7 +1963,7 @@ fn main() -> anyhow::Result<()> {
             }
         })?
     };
-    if !bench_mode {
+    if !bench_mode && !needs_project_pick {
         keep_keel_state_out_of_git(&root);
     }
 
@@ -2029,20 +2040,32 @@ fn main() -> anyhow::Result<()> {
         }
     }
 
-    let (model_name, base_url) =
-        resolve_provider_settings(model_opt, base_url_opt, api_key_opt.as_deref(), dump_config)
-            .inspect_err(|error| {
-                if json_mode {
-                    println!(
-                        "{}",
-                        json!({"type":"done","status":"error","error":format!("{error:#}")})
-                    );
-                }
-            })?;
+    let (model_name, base_url) = match resolve_provider_settings(
+        model_opt,
+        base_url_opt,
+        api_key_opt.as_deref(),
+        dump_config,
+    ) {
+        Ok(pair) => pair,
+        Err(_) if tui_mode => (
+            "bonsai-9b".to_string(),
+            "http://127.0.0.1:8080/v1".to_string(),
+        ),
+        Err(error) => {
+            if json_mode {
+                println!(
+                    "{}",
+                    json!({"type":"done","status":"error","error":format!("{error:#}")})
+                );
+            }
+            return Err(error);
+        }
+    };
 
     if tui_mode {
         return tui::run(tui::Config {
             root,
+            needs_project_pick,
             model: model_name,
             base_url,
             api_key: api_key_opt,
