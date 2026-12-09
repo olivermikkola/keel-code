@@ -147,13 +147,13 @@ class MeterProxy:
                     with urllib.request.urlopen(req, timeout=600) as resp:
                         raw = resp.read()
                         ctype = resp.headers.get("Content-Type", "application/json")
+                        if is_chat:
+                            self._extract_usage(raw, ctype)
                         self.send_response(resp.status)
                         self.send_header("Content-Type", ctype)
                         self.send_header("Content-Length", str(len(raw)))
                         self.end_headers()
                         self.wfile.write(raw)
-                        if is_chat:
-                            self._extract_usage(raw, ctype)
                 except urllib.error.HTTPError as err:
                     raw = err.read()
                     self.send_response(err.code)
