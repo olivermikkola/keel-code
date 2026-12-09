@@ -69,7 +69,8 @@ pub use sandbox::{
     LandlockPlugin, SandboxPolicy, COMMON_TOOLCHAIN_ROOTS, DEFAULT_DEVICE_NODES, TOOLCHAIN_ENV_VARS,
 };
 pub use subagent::{
-    run_subagent, SubagentEnd, SubagentPlugin, SubagentReport, SubagentRole, SubagentStart,
+    run_subagent, SubagentEnd, SubagentLlm, SubagentLlmPlugin, SubagentPlugin, SubagentReport,
+    SubagentRole, SubagentStart,
 };
 pub use swarm::{export_handoff, ingest_handoff, HandoffEnvelope, HandoffIngestReport};
 pub use symbols::{
@@ -1174,6 +1175,42 @@ impl Agent<'_> {
                 return Ok(text);
             }
             consecutive_empty_replies = 0;
+            // When a turn emits multiple `subagent` calls (all read-only and
+            // isolated in their own Context), run them concurrently so a
+            // `--parallel N` worker server can batch them in one shot.
+            let parallel_subagent_indices: Vec<usize> = tool_calls
+                .iter()
+                .enumerate()
+                .filter_map(|(i, c)| (c.name == "subagent").then_some(i))
+                .collect();
+            let mut precomputed: std::collections::HashMap<usize, String> =
+                std::collections::HashMap::new();
+            if parallel_subagent_indices.len() >= 2
+                && !cancel_token.as_ref().is_some_and(|c| c.is_cancelled())
+            {
+                for &i in &parallel_subagent_indices {
+                    self.ctx.emit(&ToolStart(tool_calls[i].clone()));
+                }
+                let pairs: Vec<(usize, String)> = std::thread::scope(|s| {
+                    let handles: Vec<_> = parallel_subagent_indices
+                        .iter()
+                        .map(|&i| {
+                            let call = &tool_calls[i];
+                            s.spawn(move || (i, self.execute(call)))
+                        })
+                        .collect();
+                    handles
+                        .into_iter()
+                        .map(|h| {
+                            h.join()
+                                .unwrap_or_else(|_| (0, "error: subagent thread panicked".into()))
+                        })
+                        .collect()
+                });
+                for (i, out) in pairs {
+                    precomputed.insert(i, out);
+                }
+            }
             let mut step_results = Vec::new();
             for (idx, call) in tool_calls.iter().enumerate() {
                 if cancel_token.as_ref().is_some_and(|c| c.is_cancelled()) {
@@ -1203,8 +1240,12 @@ impl Agent<'_> {
                         turn_touched_files.insert(p.to_string());
                     }
                 }
-                self.ctx.emit(&ToolStart(call.clone()));
-                let mut out = self.execute(call);
+                let mut out = if let Some(out) = precomputed.remove(&idx) {
+                    out
+                } else {
+                    self.ctx.emit(&ToolStart(call.clone()));
+                    self.execute(call)
+                };
                 if let Some(guard) = self.ctx.service::<guard::RepeatToolGuard>() {
                     if let Some(reminder) = guard.observe(call) {
                         out.push_str(&reminder);

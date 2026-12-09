@@ -22,6 +22,24 @@ use std::sync::Arc;
 pub struct SubagentStart(pub String);
 pub struct SubagentEnd(pub String);
 
+/// Optional dedicated LLM service for subagents (e.g. a fast 9B worker pool
+/// with `--parallel 3` while the parent runs a larger orchestrator model).
+#[derive(Clone)]
+pub struct SubagentLlm(pub Arc<dyn Llm>);
+
+/// Mounts a dedicated [`SubagentLlm`] into the kernel context.
+pub struct SubagentLlmPlugin(pub Arc<dyn Llm>);
+
+impl Plugin for SubagentLlmPlugin {
+    fn name(&self) -> &str {
+        "subagent-llm"
+    }
+
+    fn apply(&self, scope: &mut Scope) {
+        scope.provide(SubagentLlm(self.0.clone()));
+    }
+}
+
 /// Specialized role for subagent delegation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -41,20 +59,24 @@ impl SubagentRole {
     }
 
     pub fn system_prompt(&self, root: &Path) -> String {
-        match self {
-            Self::Researcher => format!(
-                "You are an expert research subagent working in {}. Use read-only tools (read_file, grep, list_dir, search_symbols, outline_file, get_symbol, repomap) to investigate and provide a direct, concise, factual answer to the prompt. Once you have gathered sufficient evidence, output your final answer directly and do not invoke additional tools. Do not ask for user input.",
-                root.display()
-            ),
-            Self::Navigator => format!(
-                "You are an expert codebase navigation subagent working in {}. Use repomap, outline_file, search_symbols, and get_symbol to explore project architecture, references, and symbol definitions, then provide an architectural summary answering the prompt. Once you have gathered sufficient evidence, output your final answer directly and do not invoke additional tools. Do not ask for user input.",
-                root.display()
-            ),
-            Self::Auditor => format!(
-                "You are a thorough security and reliability code auditor working in {}. Use read-only tools (read_file, grep, list_dir, search_symbols, outline_file, get_symbol, repomap) to identify vulnerabilities, boundary condition oversights, and logic bugs related to the prompt. Report exact file paths and lines. Once your findings are compiled, output your final assessment directly and do not invoke additional tools.",
-                root.display()
-            ),
-        }
+        // Keep a common leading prefix across all roles so llama-server's
+        // shared KV cache reuses prefill across parallel worker slots.
+        let shared = format!(
+            "You are an isolated read-only subagent working in {}. Use read-only tools (read_file, grep, list_dir, search_symbols, outline_file, get_symbol, repomap) to investigate and report concise, factual findings with exact file paths and lines. Once you have sufficient evidence, output your final answer directly without calling additional tools. Do not ask for user input.",
+            root.display()
+        );
+        let role_note = match self {
+            Self::Researcher => {
+                "Role: expert research subagent — answer the specific question directly."
+            }
+            Self::Navigator => {
+                "Role: expert codebase navigation subagent — map architecture, symbols, and references."
+            }
+            Self::Auditor => {
+                "Role: security and reliability auditor — find bugs, edge cases, and vulnerabilities."
+            }
+        };
+        format!("{shared}\n{role_note}")
     }
 }
 
@@ -181,7 +203,7 @@ impl Tool for SubagentTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "subagent".into(),
-            description: "Delegate a research, search, or isolated investigation subtask to a subagent with a fresh, clean context window. The subagent runs read-only tools (read_file, grep, list_dir, search_symbols, outline_file, get_symbol, repomap) against the workspace and returns its concise findings back to you.".into(),
+            description: "Delegate a research, search, or isolated investigation subtask to a read-only subagent with a fresh context window. You can invoke multiple `subagent` calls in a single turn and Keel runs them in parallel.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -252,7 +274,17 @@ impl Plugin for SubagentPlugin {
     }
 
     fn apply(&self, scope: &mut Scope) {
-        let Some(llm) = scope.context().service::<Arc<dyn Llm>>() else {
+        let llm = scope
+            .context()
+            .service::<SubagentLlm>()
+            .map(|s| s.0.clone())
+            .or_else(|| {
+                scope
+                    .context()
+                    .service::<Arc<dyn Llm>>()
+                    .map(|l| (*l).clone())
+            });
+        let Some(llm) = llm else {
             return;
         };
         let reg = scope
@@ -267,7 +299,7 @@ impl Plugin for SubagentPlugin {
 
         reg.register(Arc::new(SubagentTool {
             root: self.root.clone(),
-            llm: (*llm).clone(),
+            llm,
             landlock_enabled: self.landlock_enabled,
             cancel_token: cancel,
         }));
@@ -416,5 +448,88 @@ mod tests {
         assert!(rep.answer.contains("cancelled"));
 
         let _ = std::fs::remove_dir_all(tmp);
+    }
+
+    #[test]
+    fn parallel_subagents_run_concurrently_on_dedicated_worker_llm() {
+        use crate::ToolCall;
+        use std::sync::Barrier;
+
+        struct WorkerBarrierLlm(Arc<Barrier>);
+        impl Llm for WorkerBarrierLlm {
+            fn complete(&self, messages: &[Message], _: &[crate::ToolSpec]) -> Result<Message> {
+                // Deadlocks unless all 3 subagent calls execute concurrently.
+                self.0.wait();
+                let user = messages
+                    .iter()
+                    .rev()
+                    .find_map(|m| match m {
+                        Message::User { text } => Some(text.as_str()),
+                        _ => None,
+                    })
+                    .unwrap_or("");
+                Ok(Message::Assistant {
+                    text: format!("worker:{user}"),
+                    tool_calls: vec![],
+                })
+            }
+        }
+
+        let parent_llm: Arc<dyn Llm> = Arc::new(ScriptLlm(Mutex::new(vec![
+            Message::Assistant {
+                text: String::new(),
+                tool_calls: vec![
+                    ToolCall {
+                        id: "c1".into(),
+                        name: "subagent".into(),
+                        args: json!({"prompt": "alpha", "role": "researcher"}),
+                    },
+                    ToolCall {
+                        id: "c2".into(),
+                        name: "subagent".into(),
+                        args: json!({"prompt": "beta", "role": "navigator"}),
+                    },
+                    ToolCall {
+                        id: "c3".into(),
+                        name: "subagent".into(),
+                        args: json!({"prompt": "gamma", "role": "auditor"}),
+                    },
+                ],
+            },
+            Message::Assistant {
+                text: "synthesized".into(),
+                tool_calls: vec![],
+            },
+        ])));
+
+        let root = std::env::temp_dir().join(format!("keel-par-sub-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let ctx = Context::new();
+        let _p_llm = ctx.mount(&LlmPlugin(parent_llm));
+        let _p_worker = ctx.mount(&SubagentLlmPlugin(Arc::new(WorkerBarrierLlm(Arc::new(
+            Barrier::new(3),
+        )))));
+        let _p_app = ctx.mount(&ApproverPlugin(Arc::new(ReadOnly)));
+        let _p_log = ctx.mount(&SessionLogPlugin(SessionLog::none()));
+        let _p_sub = ctx.mount(&SubagentPlugin {
+            root: root.clone(),
+            landlock_enabled: false,
+        });
+
+        let mut history = Vec::new();
+        let ans = Agent::run_from_context(&ctx, &mut history, "investigate", 5).unwrap();
+        assert_eq!(ans, "synthesized");
+        let tool_msgs: Vec<String> = history
+            .iter()
+            .filter_map(|m| match m {
+                Message::Tool { content, .. } => Some(content.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(tool_msgs.len(), 3);
+        assert!(tool_msgs[0].contains("worker:alpha"));
+        assert!(tool_msgs[1].contains("worker:beta"));
+        assert!(tool_msgs[2].contains("worker:gamma"));
+        let _ = std::fs::remove_dir_all(root);
     }
 }
