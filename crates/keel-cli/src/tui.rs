@@ -1183,6 +1183,33 @@ impl App {
             }
             return;
         }
+        if self.palette.is_some() {
+            let count = self.filtered_palette_actions().len();
+            if let Some(palette) = self.palette.as_mut() {
+                match mouse.kind {
+                    MouseEventKind::ScrollUp if count > 0 => {
+                        palette.selected = palette.selected.saturating_sub(1);
+                    }
+                    MouseEventKind::ScrollDown if count > 0 => {
+                        palette.selected = (palette.selected + 1).min(count - 1);
+                    }
+                    _ => {}
+                }
+            }
+            return;
+        }
+        if let Some(picker) = self.model_picker.as_mut() {
+            match mouse.kind {
+                MouseEventKind::ScrollUp => {
+                    picker.selected = picker.selected.saturating_sub(1);
+                }
+                MouseEventKind::ScrollDown => {
+                    picker.selected = (picker.selected + 1).min(KNOWN_MODELS.len() - 1);
+                }
+                _ => {}
+            }
+            return;
+        }
         match mouse.kind {
             MouseEventKind::ScrollUp => {
                 if self.show_diff {
@@ -2057,10 +2084,25 @@ impl App {
                 "direct"
             },
         ));
+        if let Some(worker) = std::env::var("KEEL_SUBAGENT_MODEL")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                std::env::var("KEEL_SUBAGENT_BASE_URL")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+            })
+        {
+            lines.push(ship_line("workers", &worker));
+        }
         if let Some(tokens) = self.config.max_context_tokens {
             lines.push(ship_line("context", &format!("{tokens} tokens")));
         }
         if let Some(stats) = &self.last_stats {
+            if let Some(used) = stats.estimated_tokens {
+                let cap = self.config.max_context_tokens.unwrap_or(32_768).max(1);
+                lines.push(context_meter_line(used, cap));
+            }
             lines.push(Line::from(""));
             lines.push(Line::from(Span::styled(
                 " LAST TURN",
@@ -2341,12 +2383,19 @@ impl App {
             Style::default().fg(MUTED),
         )));
         let block = modal_block(" Command palette ", JADE);
+        let inner = block.inner(box_area);
         frame.render_widget(
             Paragraph::new(Text::from(lines))
                 .block(block)
                 .wrap(Wrap { trim: false }),
             box_area,
         );
+        let cursor_x = inner
+            .x
+            .saturating_add(3)
+            .saturating_add(palette.query.chars().count() as u16)
+            .min(inner.right().saturating_sub(1));
+        frame.set_cursor_position((cursor_x, inner.y));
     }
 
     fn render_diff(&self, frame: &mut Frame, area: Rect) {
@@ -2607,6 +2656,25 @@ fn ship_line(label: &str, value: &str) -> Line<'static> {
     Line::from(vec![
         Span::styled(format!(" {label:<9}"), Style::default().fg(MUTED)),
         Span::styled(truncate(value, 18), Style::default().fg(FOAM)),
+    ])
+}
+
+fn context_meter_line(used: usize, cap: usize) -> Line<'static> {
+    let pct = ((used.saturating_mul(100)) / cap.max(1)).min(100);
+    let width = 12usize;
+    let filled = (pct * width) / 100;
+    let bar = format!("{}{}", "█".repeat(filled), "░".repeat(width - filled));
+    let color = if pct >= 90 {
+        ROSE
+    } else if pct >= 75 {
+        AMBER
+    } else {
+        JADE
+    };
+    Line::from(vec![
+        Span::styled(" ctx      ", Style::new().fg(MUTED)),
+        Span::styled(bar, Style::new().fg(color)),
+        Span::styled(format!(" {pct:>3}%"), Style::new().fg(FOAM)),
     ])
 }
 
@@ -3010,6 +3078,12 @@ fn format_tool_args(value: &Value) -> String {
         return match active {
             Some(desc) => format!("{} items · {}", todos.len(), truncate(desc, 64)),
             None => format!("{} items", todos.len()),
+        };
+    }
+    if let Some(prompt) = map.get("prompt").and_then(Value::as_str) {
+        return match map.get("role").and_then(Value::as_str) {
+            Some(role) => format!("[{role}] {}", truncate(prompt, 76)),
+            None => truncate(prompt, 92),
         };
     }
     let path = map
@@ -3658,6 +3732,15 @@ mod tests {
             })),
             "1 items · Audit UI"
         );
+        assert_eq!(
+            format_tool_args(&serde_json::json!({
+                "role": "auditor",
+                "prompt": "Check auth boundary"
+            })),
+            "[auditor] Check auth boundary"
+        );
+        let meter = context_meter_line(16_384, 32_768).to_string();
+        assert!(meter.contains("50%") && meter.contains("██████░░░░░░"));
 
         let dir = std::env::temp_dir().join(format!("keel-nm-{}", std::process::id()));
         std::fs::create_dir_all(dir.join("Projects").join("node_modules")).unwrap();

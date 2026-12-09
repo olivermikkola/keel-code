@@ -3374,6 +3374,12 @@ impl LocalModelServer {
         let log_path = std::env::temp_dir().join(format!("keel-llama-server-{port}.log"));
         let log = std::fs::File::create(&log_path)?;
         eprintln!("keel: starting local model {model_id} …");
+        let parallel: usize = std::env::var("KEEL_PARALLEL")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(1)
+            .clamp(1, 8);
+        let parallel_str = parallel.to_string();
         let mut command = std::process::Command::new(server);
         command
             .arg("-m")
@@ -3387,7 +3393,7 @@ impl LocalModelServer {
                 "-ctv",
                 "q8_0",
                 "--parallel",
-                "1",
+                &parallel_str,
             ])
             .args(["--alias", &model_id, "--jinja"])
             .stdin(std::process::Stdio::null())
