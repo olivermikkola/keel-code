@@ -7,7 +7,10 @@
 //! while the current turn is still running.
 
 use anyhow::Result;
-use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use crossterm::event::{
+    self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind,
+    KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
 use ratatui::prelude::*;
 use ratatui::widgets::{
     Block, BorderType, Borders, Clear, List, ListItem, ListState, Padding, Paragraph, Scrollbar,
@@ -37,6 +40,42 @@ const DIFF_ADD_BG: Color = Color::Rgb(14, 38, 32);
 const DIFF_DEL_BG: Color = Color::Rgb(45, 20, 26);
 const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 const POLL: Duration = Duration::from_millis(60);
+
+const SLASH_COMMANDS: [(&str, PaletteAction, &str); 9] = [
+    ("/new", PaletteAction::NewSession, "start a fresh session"),
+    (
+        "/model",
+        PaletteAction::ModelPicker,
+        "choose local or API model",
+    ),
+    (
+        "/diff",
+        PaletteAction::ShowDiff,
+        "review workspace git diff",
+    ),
+    (
+        "/sessions",
+        PaletteAction::ToggleLogbook,
+        "toggle sessions drawer",
+    ),
+    (
+        "/ship",
+        PaletteAction::ToggleSidebar,
+        "toggle ship status drawer",
+    ),
+    (
+        "/details",
+        PaletteAction::ToggleDetails,
+        "toggle thinking and tool output",
+    ),
+    (
+        "/clear",
+        PaletteAction::ClearWake,
+        "clear current transcript view",
+    ),
+    ("/help", PaletteAction::Help, "show keyboard shortcuts"),
+    ("/quit", PaletteAction::Quit, "leave Keel TUI"),
+];
 
 const KNOWN_MODELS: [(&str, &str, &str); 7] = [
     (
@@ -265,6 +304,12 @@ struct App {
     pending_prompts: Vec<String>,
     input: Vec<char>,
     cursor: usize,
+    history: Vec<String>,
+    history_idx: Option<usize>,
+    slash_selected: usize,
+    logbook_area: Rect,
+    wake_area: Rect,
+    composer_area: Rect,
     focus: Focus,
     message_scroll: usize,
     auto_scroll: bool,
@@ -317,6 +362,12 @@ impl App {
             pending_prompts: Vec::new(),
             input: Vec::new(),
             cursor: 0,
+            history: Vec::new(),
+            history_idx: None,
+            slash_selected: 0,
+            logbook_area: Rect::default(),
+            wake_area: Rect::default(),
+            composer_area: Rect::default(),
             focus: Focus::Composer,
             message_scroll: 0,
             auto_scroll: true,
@@ -554,14 +605,63 @@ impl App {
         self.status = "Interrupting…".to_string();
     }
 
+    fn slash_matches(&self) -> Vec<(&'static str, PaletteAction, &'static str)> {
+        if self.focus != Focus::Composer || !self.input.starts_with(&['/']) {
+            return Vec::new();
+        }
+        let text: String = self.input.iter().collect();
+        if text.contains('\n') || text.contains(' ') {
+            return Vec::new();
+        }
+        let needle = text.to_lowercase();
+        SLASH_COMMANDS
+            .into_iter()
+            .filter(|(cmd, _, _)| cmd.starts_with(&needle))
+            .collect()
+    }
+
+    fn history_step(&mut self, older: bool) {
+        if self.history.is_empty() {
+            return;
+        }
+        let next = match (self.history_idx, older) {
+            (None, true) => Some(self.history.len() - 1),
+            (None, false) => None,
+            (Some(0), true) => Some(0),
+            (Some(i), true) => Some(i - 1),
+            (Some(i), false) if i + 1 < self.history.len() => Some(i + 1),
+            (Some(_), false) => None,
+        };
+        self.history_idx = next;
+        self.input = next
+            .map(|i| self.history[i].chars().collect())
+            .unwrap_or_default();
+        self.cursor = self.input.len();
+    }
+
     fn submit(&mut self) {
+        let matches = self.slash_matches();
+        if !matches.is_empty() {
+            let idx = self.slash_selected.min(matches.len() - 1);
+            let (_, action, _) = matches[idx];
+            self.input.clear();
+            self.cursor = 0;
+            self.slash_selected = 0;
+            self.execute_palette_action(action);
+            return;
+        }
         let prompt: String = self.input.iter().collect();
         let prompt = prompt.trim().to_string();
         if prompt.is_empty() {
             return;
         }
+        if self.history.last().map(String::as_str) != Some(prompt.as_str()) {
+            self.history.push(prompt.clone());
+        }
+        self.history_idx = None;
         self.input.clear();
         self.cursor = 0;
+        self.slash_selected = 0;
         if self.running {
             self.pending_prompts.push(prompt);
             self.status = format!("Running · {} queued", self.pending_prompts.len());
@@ -839,6 +939,14 @@ impl App {
 
         match key.code {
             KeyCode::Tab => {
+                let matches = self.slash_matches();
+                if !matches.is_empty() {
+                    let idx = self.slash_selected.min(matches.len() - 1);
+                    self.input = matches[idx].0.chars().collect();
+                    self.cursor = self.input.len();
+                    self.slash_selected = 0;
+                    return;
+                }
                 self.focus = match self.focus {
                     Focus::Logbook => Focus::Wake,
                     Focus::Wake => Focus::Composer,
@@ -927,16 +1035,51 @@ impl App {
                 _ => {}
             },
             Focus::Composer => match key.code {
+                KeyCode::Enter
+                    if key.modifiers.contains(KeyModifiers::SHIFT)
+                        || key.modifiers.contains(KeyModifiers::ALT) =>
+                {
+                    self.input.insert(self.cursor, '\n');
+                    self.cursor += 1;
+                    self.slash_selected = 0;
+                }
+                KeyCode::Char('j') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    self.input.insert(self.cursor, '\n');
+                    self.cursor += 1;
+                    self.slash_selected = 0;
+                }
                 KeyCode::Enter => self.submit(),
+                KeyCode::Up => {
+                    let matches = self.slash_matches();
+                    if !matches.is_empty() {
+                        self.slash_selected = self
+                            .slash_selected
+                            .checked_sub(1)
+                            .unwrap_or(matches.len() - 1);
+                    } else {
+                        self.history_step(true);
+                    }
+                }
+                KeyCode::Down => {
+                    let matches = self.slash_matches();
+                    if !matches.is_empty() {
+                        self.slash_selected = (self.slash_selected + 1) % matches.len();
+                    } else {
+                        self.history_step(false);
+                    }
+                }
                 KeyCode::Backspace => {
                     if self.cursor > 0 {
                         self.cursor -= 1;
                         self.input.remove(self.cursor);
+                        self.slash_selected = 0;
+                        self.history_idx = None;
                     }
                 }
                 KeyCode::Delete => {
                     if self.cursor < self.input.len() {
                         self.input.remove(self.cursor);
+                        self.slash_selected = 0;
                     }
                 }
                 KeyCode::Left => self.cursor = self.cursor.saturating_sub(1),
@@ -950,6 +1093,8 @@ impl App {
                 KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                     self.input.clear();
                     self.cursor = 0;
+                    self.slash_selected = 0;
+                    self.history_idx = None;
                 }
                 KeyCode::Char('w') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                     while self.cursor > 0 && self.input[self.cursor - 1].is_whitespace() {
@@ -960,6 +1105,7 @@ impl App {
                         self.cursor -= 1;
                         self.input.remove(self.cursor);
                     }
+                    self.slash_selected = 0;
                 }
                 KeyCode::Char(character)
                     if !key.modifiers.contains(KeyModifiers::CONTROL)
@@ -967,9 +1113,63 @@ impl App {
                 {
                     self.input.insert(self.cursor, character);
                     self.cursor += 1;
+                    self.slash_selected = 0;
+                    self.history_idx = None;
                 }
                 _ => {}
             },
+        }
+    }
+
+    fn handle_mouse(&mut self, mouse: MouseEvent) {
+        let (col, row) = (mouse.column, mouse.row);
+        match mouse.kind {
+            MouseEventKind::ScrollUp => {
+                if self.show_diff {
+                    self.diff_scroll = self.diff_scroll.saturating_sub(3);
+                } else if self.show_logbook && rect_contains(self.logbook_area, col, row) {
+                    self.move_session(-1);
+                } else {
+                    self.auto_scroll = false;
+                    self.message_scroll = self.message_scroll.saturating_sub(3);
+                }
+            }
+            MouseEventKind::ScrollDown => {
+                if self.show_diff {
+                    self.diff_scroll = self.diff_scroll.saturating_add(3);
+                } else if self.show_logbook && rect_contains(self.logbook_area, col, row) {
+                    self.move_session(1);
+                } else {
+                    self.message_scroll = self.message_scroll.saturating_add(3);
+                }
+            }
+            MouseEventKind::Down(MouseButton::Left) => {
+                if self.pending_approval.is_some()
+                    || self.show_help
+                    || self.palette.is_some()
+                    || self.model_picker.is_some()
+                    || self.show_diff
+                {
+                    return;
+                }
+                if rect_contains(self.composer_area, col, row) {
+                    self.focus = Focus::Composer;
+                } else if self.show_logbook && rect_contains(self.logbook_area, col, row) {
+                    self.focus = Focus::Logbook;
+                    let inner = self.logbook_area.inner(Margin::new(1, 1));
+                    let visible = self.filtered_sessions();
+                    if let Some(rel) = row.checked_sub(inner.y) {
+                        let idx = self.session_state.offset() + usize::from(rel / 2);
+                        if let Some(&session_idx) = visible.get(idx) {
+                            self.session_idx = session_idx;
+                            self.load_session(session_idx);
+                        }
+                    }
+                } else if rect_contains(self.wake_area, col, row) {
+                    self.focus = Focus::Wake;
+                }
+            }
+            _ => {}
         }
     }
 
@@ -1186,8 +1386,11 @@ impl App {
             .split(vertical[1]);
         let mut slot = 0;
         if self.show_logbook {
+            self.logbook_area = body[slot];
             self.render_logbook(frame, body[slot]);
             slot += 1;
+        } else {
+            self.logbook_area = Rect::default();
         }
         self.render_wake(frame, body[slot]);
         slot += 1;
@@ -1333,10 +1536,14 @@ impl App {
     }
 
     fn render_wake(&mut self, frame: &mut Frame, area: Rect) {
+        let input_lines = self.input.iter().filter(|&&c| c == '\n').count() + 1;
+        let composer_height = (input_lines.clamp(1, 6) as u16) + 2;
         let chunks = Layout::default()
             .direction(Direction::Vertical)
-            .constraints([Constraint::Min(4), Constraint::Length(3)])
+            .constraints([Constraint::Min(4), Constraint::Length(composer_height)])
             .split(area);
+        self.wake_area = chunks[0];
+        self.composer_area = chunks[1];
         let mut lines: Vec<Line<'static>> = Vec::new();
         if self.items.is_empty() {
             let m = Style::new().fg(MUTED);
@@ -1527,6 +1734,52 @@ impl App {
             );
         }
         self.render_composer(frame, chunks[1]);
+        self.render_slash_menu(frame, chunks[0], chunks[1]);
+    }
+
+    fn render_slash_menu(&self, frame: &mut Frame, wake_area: Rect, composer_area: Rect) {
+        let matches = self.slash_matches();
+        if matches.is_empty() || wake_area.height < 4 {
+            return;
+        }
+        let rows = matches
+            .len()
+            .min(wake_area.height.saturating_sub(2) as usize);
+        let height = (rows as u16) + 2;
+        let width = 56u16.min(composer_area.width.saturating_sub(2));
+        let popup = Rect {
+            x: composer_area.x.saturating_add(1),
+            y: composer_area.y.saturating_sub(height),
+            width,
+            height,
+        };
+        frame.render_widget(Clear, popup);
+        let selected = self.slash_selected.min(matches.len() - 1);
+        let lines: Vec<Line<'static>> = matches
+            .iter()
+            .take(rows)
+            .enumerate()
+            .map(|(idx, (cmd, _, hint))| {
+                let is_sel = idx == selected;
+                let bg = if is_sel { SURFACE_RAISED } else { SURFACE };
+                Line::from(vec![
+                    Span::styled(
+                        if is_sel { "▸ " } else { "  " },
+                        Style::new().fg(JADE_BRIGHT).bg(bg),
+                    ),
+                    Span::styled(
+                        format!("{cmd:<10}"),
+                        Style::new()
+                            .fg(if is_sel { JADE_BRIGHT } else { FOAM })
+                            .bg(bg)
+                            .bold(),
+                    ),
+                    Span::styled(format!(" {hint}"), Style::new().fg(MUTED).bg(bg)),
+                ])
+            })
+            .collect();
+        let block = modal_block(" Commands (Tab complete · Enter run) ", JADE);
+        frame.render_widget(Paragraph::new(Text::from(lines)).block(block), popup);
     }
 
     fn render_composer(&self, frame: &mut Frame, area: Rect) {
@@ -1534,12 +1787,34 @@ impl App {
         let input: String = self.input.iter().collect();
         let accent = if focused { JADE_BRIGHT } else { BORDER_SUBTLE };
         let prompt = Span::styled("❯ ", Style::new().fg(accent).bold());
-        let body = if input.is_empty() {
-            Span::styled("Ask Keel anything…", Style::new().fg(MUTED))
+        let lines: Vec<Line<'static>> = if input.is_empty() {
+            vec![Line::from(vec![
+                prompt,
+                Span::styled(
+                    "Ask Keel anything… (/ for commands)",
+                    Style::new().fg(MUTED),
+                ),
+            ])]
         } else {
-            Span::styled(input, Style::new().fg(FOAM))
+            input
+                .split('\n')
+                .enumerate()
+                .map(|(idx, raw)| {
+                    let prefix = if idx == 0 {
+                        prompt.clone()
+                    } else {
+                        Span::styled("  ", Style::new().fg(MUTED))
+                    };
+                    Line::from(vec![
+                        prefix,
+                        Span::styled(raw.to_string(), Style::new().fg(FOAM)),
+                    ])
+                })
+                .collect()
         };
-        let text = Line::from(vec![prompt, body]);
+        let (cursor_row, cursor_col) = cursor_row_col(&self.input, self.cursor);
+        let visible_rows = area.height.saturating_sub(2) as usize;
+        let scroll_y = cursor_row.saturating_sub(visible_rows.saturating_sub(1));
         let title = if self.running {
             format!(
                 " {} running{} · Enter queues · x interrupts ",
@@ -1551,7 +1826,7 @@ impl App {
                 }
             )
         } else if focused {
-            " Enter send · Esc scroll ".to_string()
+            " Enter send · Shift+Enter newline · / commands ".to_string()
         } else {
             " i to type ".to_string()
         };
@@ -1562,14 +1837,23 @@ impl App {
             .style(Style::new().bg(SURFACE))
             .title_bottom(Line::from(Span::styled(title, Style::new().fg(MUTED))).right_aligned());
         let composer_area = area.inner(Margin::new(1, 0));
-        frame.render_widget(Paragraph::new(text).block(block), composer_area);
+        frame.render_widget(
+            Paragraph::new(Text::from(lines))
+                .block(block)
+                .scroll((scroll_y.min(u16::MAX as usize) as u16, 0)),
+            composer_area,
+        );
         if focused {
             let x = composer_area
                 .x
                 .saturating_add(3)
-                .saturating_add(self.cursor as u16)
+                .saturating_add(cursor_col as u16)
                 .min(composer_area.right().saturating_sub(2));
-            let y = composer_area.y.saturating_add(1);
+            let y = composer_area
+                .y
+                .saturating_add(1)
+                .saturating_add((cursor_row - scroll_y) as u16)
+                .min(composer_area.bottom().saturating_sub(2));
             frame.set_cursor_position((x, y));
         }
     }
@@ -2554,6 +2838,27 @@ fn filter_folders(all: &[PathBuf], filter: &str, home: &Path) -> Vec<PathBuf> {
     shown
 }
 
+fn rect_contains(rect: Rect, col: u16, row: u16) -> bool {
+    col >= rect.x
+        && col < rect.x.saturating_add(rect.width)
+        && row >= rect.y
+        && row < rect.y.saturating_add(rect.height)
+}
+
+fn cursor_row_col(input: &[char], cursor: usize) -> (usize, usize) {
+    let mut row = 0usize;
+    let mut col = 0usize;
+    for &ch in input.iter().take(cursor) {
+        if ch == '\n' {
+            row += 1;
+            col = 0;
+        } else {
+            col += 1;
+        }
+    }
+    (row, col)
+}
+
 /// Which list row a mouse click on screen row `row` hit, if any.
 fn clicked_row(list: Rect, offset: usize, len: usize, column: u16, row: u16) -> Option<usize> {
     let inside = column >= list.x
@@ -2727,6 +3032,7 @@ pub fn run(config: Config) -> Result<()> {
     }
 
     let mut terminal = ratatui::init();
+    let _ = crossterm::execute!(std::io::stdout(), EnableMouseCapture);
     let result: Result<()> = (|| {
         loop {
             app.drain_agent();
@@ -2734,6 +3040,7 @@ pub fn run(config: Config) -> Result<()> {
             if event::poll(POLL)? {
                 match event::read()? {
                     Event::Key(key) => app.handle_key(key),
+                    Event::Mouse(mouse) => app.handle_mouse(mouse),
                     Event::Paste(text) if app.focus == Focus::Composer => {
                         for character in text.chars() {
                             app.input.insert(app.cursor, character);
@@ -2750,6 +3057,7 @@ pub fn run(config: Config) -> Result<()> {
         }
         Ok(())
     })();
+    let _ = crossterm::execute!(std::io::stdout(), DisableMouseCapture);
     ratatui::restore();
     result
 }
@@ -2916,5 +3224,54 @@ mod tests {
         assert!(screen.contains("+1 -1"));
         assert!(screen.contains("-old"));
         assert!(screen.contains("+new"));
+    }
+
+    #[test]
+    fn multiline_slash_commands_and_mouse_scroll() {
+        let mut app = App::new(Config {
+            root: PathBuf::from("/tmp/demo-app"),
+            model: "bonsai-9b".into(),
+            base_url: "http://127.0.0.1:8080/v1".into(),
+            ..Default::default()
+        });
+        // Multiline input with Shift+Enter
+        for ch in "line1".chars() {
+            app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT));
+        for ch in "line2".chars() {
+            app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        assert_eq!(cursor_row_col(&app.input, app.cursor), (1, 5));
+
+        // Slash command filtering + Enter execution (/ship toggles sidebar)
+        app.input = "/sh".chars().collect();
+        app.cursor = app.input.len();
+        assert_eq!(app.slash_matches().first().map(|m| m.0), Some("/ship"));
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 28)).unwrap();
+        term.draw(|f| app.render(f)).unwrap();
+        let screen: String = term
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(screen.contains("Commands") && screen.contains("/ship"));
+
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(app.show_sidebar);
+        assert!(app.input.is_empty());
+
+        // Mouse wheel scrolls wake
+        app.message_scroll = 10;
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::ScrollUp,
+            column: 20,
+            row: 10,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert_eq!(app.message_scroll, 7);
+        assert!(!app.auto_scroll);
     }
 }
