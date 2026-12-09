@@ -795,7 +795,7 @@ impl App {
                     .to_string();
                 let args = value
                     .get("arguments")
-                    .map(|args| compact_json(args, 180))
+                    .map(format_tool_args)
                     .unwrap_or_default();
                 self.items.push(Item::ToolCall { name, args });
                 self.auto_scroll = true;
@@ -1496,6 +1496,15 @@ impl App {
         }
     }
 
+    fn has_modal(&self) -> bool {
+        self.pending_approval.is_some()
+            || self.show_help
+            || self.palette.is_some()
+            || self.model_picker.is_some()
+            || self.project_picker.is_some()
+            || self.show_diff
+    }
+
     fn spinner(&self) -> &'static str {
         SPINNER[((self.animation / 2) as usize) % SPINNER.len()]
     }
@@ -1582,25 +1591,37 @@ impl App {
             MUTED
         };
         let sep = Span::styled(" · ", Style::new().fg(BORDER_SUBTLE));
-        let line = Line::from(vec![
+        let compact = area.width < 92;
+        let title_max = if compact { 16 } else { 28 };
+        let model_max = if compact {
+            area.width.saturating_sub(42).clamp(12, 24) as usize
+        } else {
+            30
+        };
+        let mut spans = vec![
             Span::styled(" ◢ KEEL ", Style::new().bg(JADE).fg(INK).bold()),
             Span::styled("◣ ", Style::new().fg(RUST).bg(SURFACE)),
             Span::styled(
-                truncate(&self.session_title, 28),
+                truncate(&self.session_title, title_max),
                 Style::new().fg(FOAM).bold(),
             ),
             sep.clone(),
             status_span,
             Span::raw(" "),
             Span::styled(
-                format!(" {} ", self.model),
+                format!(" {} ", truncate(&self.model, model_max)),
                 Style::new().bg(SURFACE_RAISED).fg(FOAM),
             ),
-            sep.clone(),
-            Span::styled(truncate(workspace, 24), Style::new().fg(MUTED)),
-            sep,
-            Span::styled(safety_label(&self.config), Style::new().fg(safety_color)),
-        ]);
+        ];
+        if !compact {
+            spans.extend([
+                sep.clone(),
+                Span::styled(truncate(workspace, 24), Style::new().fg(MUTED)),
+                sep,
+                Span::styled(safety_label(&self.config), Style::new().fg(safety_color)),
+            ]);
+        }
+        let line = Line::from(spans);
         frame.render_widget(
             Paragraph::new(line).style(Style::default().bg(SURFACE)),
             area,
@@ -1776,11 +1797,17 @@ impl App {
                     }
                 }
                 Item::ToolCall { name, args } => {
-                    lines.push(Line::from(vec![
+                    let mut spans = vec![
                         Span::styled("  ▸ ", Style::new().fg(RUST)),
                         Span::styled(name.clone(), Style::new().fg(RUST_BRIGHT).bold()),
-                        Span::styled(format!("  {}", truncate(args, 96)), Style::new().fg(MUTED)),
-                    ]));
+                    ];
+                    if !args.is_empty() {
+                        spans.push(Span::styled(
+                            format!("  {}", truncate(args, 96)),
+                            Style::new().fg(MUTED),
+                        ));
+                    }
+                    lines.push(Line::from(spans));
                 }
                 Item::ToolResult { id, output } => {
                     if self.show_details {
@@ -1989,7 +2016,7 @@ impl App {
                 .scroll((scroll_y.min(u16::MAX as usize) as u16, 0)),
             composer_area,
         );
-        if focused {
+        if focused && !self.has_modal() {
             let x = composer_area
                 .x
                 .saturating_add(3)
@@ -2502,6 +2529,12 @@ impl App {
             },
         ]);
         frame.render_widget(Paragraph::new(search_line), rows[0]);
+        let cursor_x = rows[0]
+            .x
+            .saturating_add(2)
+            .saturating_add(picker.query.chars().count() as u16)
+            .min(rows[0].right().saturating_sub(1));
+        frame.set_cursor_position((cursor_x, rows[0].y));
 
         picker.list_area = rows[1];
         let max_rows = (rows[1].height as usize).max(1);
@@ -2510,6 +2543,8 @@ impl App {
         } else if picker.selected >= picker.offset + max_rows {
             picker.offset = picker.selected + 1 - max_rows;
         }
+        let row_width = rows[1].width as usize;
+        let path_max = row_width.saturating_sub(28).max(12);
         let mut lines = Vec::new();
         if shown.is_empty() {
             lines.push(Line::from(Span::styled(
@@ -2524,22 +2559,24 @@ impl App {
                     .file_name()
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_else(|| path.display().to_string());
+                let name_col = format!("{:<24} ", truncate(&name, 24));
+                let path_col = truncate(&tilde(path, &picker.home), path_max);
+                let used = 2 + name_col.chars().count() + path_col.chars().count();
+                let pad = " ".repeat(row_width.saturating_sub(used));
                 lines.push(Line::from(vec![
                     Span::styled(
                         if is_sel { "▸ " } else { "  " },
                         Style::new().fg(JADE_BRIGHT).bg(bg),
                     ),
                     Span::styled(
-                        format!("{:<24} ", truncate(&name, 24)),
+                        name_col,
                         Style::new()
                             .fg(if is_sel { FOAM } else { MUTED })
                             .bg(bg)
                             .bold(),
                     ),
-                    Span::styled(
-                        truncate(&tilde(path, &picker.home), 42),
-                        Style::new().fg(MUTED).bg(bg),
-                    ),
+                    Span::styled(path_col, Style::new().fg(MUTED).bg(bg)),
+                    Span::styled(pad, Style::new().bg(bg)),
                 ]));
             }
         }
@@ -2955,6 +2992,42 @@ fn file_stem(path: &Path) -> String {
         .to_string()
 }
 
+fn format_tool_args(value: &Value) -> String {
+    let Some(map) = value.as_object() else {
+        return compact_json(value, 120);
+    };
+    if map.is_empty() {
+        return String::new();
+    }
+    if let Some(cmd) = map.get("command").and_then(Value::as_str) {
+        return truncate(cmd, 100);
+    }
+    if let Some(todos) = map.get("todos").and_then(Value::as_array) {
+        let active = todos
+            .iter()
+            .find(|t| t.get("status").and_then(Value::as_str) == Some("in_progress"))
+            .and_then(|t| t.get("description").and_then(Value::as_str));
+        return match active {
+            Some(desc) => format!("{} items · {}", todos.len(), truncate(desc, 64)),
+            None => format!("{} items", todos.len()),
+        };
+    }
+    let path = map
+        .get("path")
+        .or_else(|| map.get("file_path"))
+        .and_then(Value::as_str);
+    let query = map
+        .get("pattern")
+        .or_else(|| map.get("query"))
+        .and_then(Value::as_str);
+    match (query, path) {
+        (Some(q), Some(p)) => format!("\"{}\" in {}", truncate(q, 40), truncate(p, 50)),
+        (Some(q), None) => format!("\"{}\"", truncate(q, 80)),
+        (None, Some(p)) => truncate(p, 96),
+        (None, None) => compact_json(value, 100),
+    }
+}
+
 fn compact_json(value: &Value, max: usize) -> String {
     let text = value.to_string();
     truncate(&text, max)
@@ -3022,11 +3095,16 @@ fn project_folders(home: &Path) -> Vec<PathBuf> {
             .flatten()
             .map(|entry| entry.path())
             .filter(|path| {
-                let hidden = path
-                    .file_name()
-                    .is_none_or(|name| name.to_string_lossy().starts_with('.'));
+                let skip = path.file_name().is_none_or(|name| {
+                    let s = name.to_string_lossy();
+                    s.starts_with('.')
+                        || matches!(
+                            s.as_ref(),
+                            "node_modules" | "target" | "__pycache__" | "dist" | "build"
+                        )
+                });
                 // Directly in home only git repos count: skips Downloads etc.
-                !hidden && path.is_dir() && (parent != home || path.join(".git").exists())
+                !skip && path.is_dir() && (parent != home || path.join(".git").exists())
             })
             .map(|path| (last_used(&path), path))
             .collect();
@@ -3556,6 +3634,37 @@ mod tests {
         assert!(app.project_picker.is_none());
         assert!(!app.config.needs_project_pick);
         assert_eq!(app.config.root, std::fs::canonicalize(&alpha).unwrap());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn formats_tool_args_and_skips_node_modules() {
+        assert_eq!(format_tool_args(&serde_json::json!({})), "");
+        assert_eq!(
+            format_tool_args(&serde_json::json!({"path": "Sources/ContentView.swift"})),
+            "Sources/ContentView.swift"
+        );
+        assert_eq!(
+            format_tool_args(&serde_json::json!({"command": "cargo test"})),
+            "cargo test"
+        );
+        assert_eq!(
+            format_tool_args(&serde_json::json!({"pattern": "foo", "path": "src"})),
+            "\"foo\" in src"
+        );
+        assert_eq!(
+            format_tool_args(&serde_json::json!({
+                "todos": [{"description": "Audit UI", "status": "in_progress"}]
+            })),
+            "1 items · Audit UI"
+        );
+
+        let dir = std::env::temp_dir().join(format!("keel-nm-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("Projects").join("node_modules")).unwrap();
+        std::fs::create_dir_all(dir.join("Projects").join("real-app")).unwrap();
+        let found = project_folders(&dir);
+        assert!(found.contains(&dir.join("Projects").join("real-app")));
+        assert!(!found.contains(&dir.join("Projects").join("node_modules")));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
