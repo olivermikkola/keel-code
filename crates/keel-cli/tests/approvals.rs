@@ -289,6 +289,13 @@ fn acp_stdio_session_streams_updates_and_honors_permissions() {
         .iter()
         .any(|u| u["params"]["update"]["sessionUpdate"] == "agent_message_chunk"));
     assert!(
+        updates
+            .iter()
+            .any(|u| u["params"]["update"]["sessionUpdate"] == "turn_summary"
+                && u["params"]["update"]["summary"]["tool_calls"].is_u64()),
+        "expected ACP turn_summary update with tool_calls count"
+    );
+    assert!(
         log_path.exists(),
         "fallback JSONL session log was not written"
     );
