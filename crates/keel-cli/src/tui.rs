@@ -9,7 +9,10 @@
 use anyhow::Result;
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::prelude::*;
-use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap};
+use ratatui::widgets::{
+    Block, BorderType, Borders, Clear, List, ListItem, ListState, Padding, Paragraph, Scrollbar,
+    ScrollbarOrientation, ScrollbarState, Wrap,
+};
 use serde_json::Value;
 use std::io::{BufRead, BufReader, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
@@ -17,11 +20,20 @@ use std::process::{Command, Stdio};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-const TEAL: Color = Color::Rgb(45, 212, 191);
-const SKY: Color = Color::Rgb(56, 189, 248);
+// Canonical Keel palette (see docs/brand/README.md).
+const INK: Color = Color::Rgb(10, 17, 18);
+const SURFACE: Color = Color::Rgb(16, 26, 28);
+const SURFACE_RAISED: Color = Color::Rgb(22, 36, 38);
+const BORDER_SUBTLE: Color = Color::Rgb(35, 56, 59);
+const FOAM: Color = Color::Rgb(238, 244, 242);
+const MUTED: Color = Color::Rgb(140, 163, 160);
+const JADE: Color = Color::Rgb(54, 179, 148);
+const JADE_BRIGHT: Color = Color::Rgb(118, 223, 194);
+const RUST: Color = Color::Rgb(220, 118, 72);
+const RUST_BRIGHT: Color = Color::Rgb(240, 148, 103);
 const AMBER: Color = Color::Rgb(251, 191, 36);
 const ROSE: Color = Color::Rgb(251, 113, 133);
-const MUTED: Color = Color::Rgb(100, 116, 139);
+const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 const POLL: Duration = Duration::from_millis(60);
 
 const KNOWN_MODELS: [(&str, &str, &str); 7] = [
@@ -62,6 +74,7 @@ const KNOWN_MODELS: [(&str, &str, &str); 7] = [
     ),
 ];
 
+#[derive(Default)]
 pub struct Config {
     pub root: PathBuf,
     pub model: String,
@@ -89,6 +102,7 @@ enum Focus {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PaletteAction {
     NewSession,
+    ToggleLogbook,
     SearchSessions,
     ModelPicker,
     ToggleSidebar,
@@ -101,8 +115,9 @@ enum PaletteAction {
 }
 
 impl PaletteAction {
-    const ALL: [PaletteAction; 10] = [
+    const ALL: [PaletteAction; 11] = [
         PaletteAction::NewSession,
+        PaletteAction::ToggleLogbook,
         PaletteAction::SearchSessions,
         PaletteAction::ModelPicker,
         PaletteAction::ToggleSidebar,
@@ -117,6 +132,7 @@ impl PaletteAction {
     fn label(self) -> &'static str {
         match self {
             Self::NewSession => "New wake",
+            Self::ToggleLogbook => "Toggle log book",
             Self::SearchSessions => "Search log book",
             Self::ModelPicker => "Choose model",
             Self::ToggleSidebar => "Toggle ship status",
@@ -132,6 +148,7 @@ impl PaletteAction {
     fn hint(self) -> &'static str {
         match self {
             Self::NewSession => "start a fresh session log",
+            Self::ToggleLogbook => "show or hide past sessions drawer",
             Self::SearchSessions => "filter the log book by title",
             Self::ModelPicker => "pick a local or API model",
             Self::ToggleSidebar => "show model, sandbox, usage and diffs",
@@ -248,6 +265,7 @@ struct App {
     focus: Focus,
     message_scroll: usize,
     auto_scroll: bool,
+    show_logbook: bool,
     show_sidebar: bool,
     show_details: bool,
     show_help: bool,
@@ -299,7 +317,8 @@ impl App {
             focus: Focus::Composer,
             message_scroll: 0,
             auto_scroll: true,
-            show_sidebar: true,
+            show_logbook: false,
+            show_sidebar: false,
             show_details: false,
             show_help: false,
             show_diff: false,
@@ -771,6 +790,10 @@ impl App {
             });
             return;
         }
+        if key.code == KeyCode::Char('b') && key.modifiers.contains(KeyModifiers::CONTROL) {
+            self.toggle_logbook();
+            return;
+        }
         if self.search_active {
             match key.code {
                 KeyCode::Esc => {
@@ -802,7 +825,13 @@ impl App {
                 self.focus = match self.focus {
                     Focus::Logbook => Focus::Wake,
                     Focus::Wake => Focus::Composer,
-                    Focus::Composer => Focus::Logbook,
+                    Focus::Composer => {
+                        if self.show_logbook {
+                            Focus::Logbook
+                        } else {
+                            Focus::Wake
+                        }
+                    }
                 };
             }
             KeyCode::Esc => {
@@ -831,6 +860,7 @@ impl App {
                 KeyCode::Char('k') | KeyCode::Up => self.move_session(-1),
                 KeyCode::Enter => self.load_session(self.session_idx),
                 KeyCode::Char('n') => self.new_session(),
+                KeyCode::Char('s') => self.toggle_logbook(),
                 KeyCode::Char('/') => {
                     self.search_active = true;
                     self.search_query.clear();
@@ -864,7 +894,7 @@ impl App {
                 KeyCode::Char('G') => self.auto_scroll = true,
                 KeyCode::Char('i') => self.focus = Focus::Composer,
                 KeyCode::Char('n') => self.new_session(),
-                KeyCode::Char('s') => self.focus = Focus::Logbook,
+                KeyCode::Char('s') => self.toggle_logbook(),
                 KeyCode::Char('v') => self.show_sidebar = !self.show_sidebar,
                 KeyCode::Char('d') => self.show_details = !self.show_details,
                 KeyCode::Char('D') => self.open_diff(),
@@ -1072,10 +1102,21 @@ impl App {
             .collect()
     }
 
+    fn toggle_logbook(&mut self) {
+        self.show_logbook = !self.show_logbook;
+        if self.show_logbook {
+            self.focus = Focus::Logbook;
+        } else if self.focus == Focus::Logbook {
+            self.focus = Focus::Composer;
+        }
+    }
+
     fn execute_palette_action(&mut self, action: PaletteAction) {
         match action {
             PaletteAction::NewSession => self.new_session(),
+            PaletteAction::ToggleLogbook => self.toggle_logbook(),
             PaletteAction::SearchSessions => {
+                self.show_logbook = true;
                 self.focus = Focus::Logbook;
                 self.search_active = true;
                 self.search_query.clear();
@@ -1094,28 +1135,16 @@ impl App {
         }
     }
 
+    fn spinner(&self) -> &'static str {
+        SPINNER[((self.animation / 2) as usize) % SPINNER.len()]
+    }
+
     fn render(&mut self, frame: &mut Frame) {
         let area = frame.area();
-        if self.pending_approval.is_some() {
-            self.render_approval(frame, area);
-            return;
-        }
-        if self.show_help {
-            self.render_help(frame, area);
-            return;
-        }
-        if self.palette.is_some() {
-            self.render_palette(frame, area);
-            return;
-        }
-        if self.model_picker.is_some() {
-            self.render_model_picker(frame, area);
-            return;
-        }
-        if self.show_diff {
-            self.render_diff(frame, area);
-            return;
-        }
+        frame.render_widget(
+            Block::default().style(Style::default().bg(INK).fg(FOAM)),
+            area,
+        );
         let vertical = Layout::default()
             .direction(Direction::Vertical)
             .constraints([
@@ -1125,67 +1154,113 @@ impl App {
             ])
             .split(area);
         self.render_header(frame, vertical[0]);
-        let mut constraints = vec![Constraint::Length(30), Constraint::Min(30)];
+
+        let mut constraints = Vec::with_capacity(3);
+        if self.show_logbook {
+            constraints.push(Constraint::Length(28));
+        }
+        constraints.push(Constraint::Min(30));
         if self.show_sidebar {
-            constraints.push(Constraint::Length(32));
+            constraints.push(Constraint::Length(30));
         }
         let body = Layout::default()
             .direction(Direction::Horizontal)
             .constraints(constraints)
             .split(vertical[1]);
-        self.render_logbook(frame, body[0]);
-        self.render_wake(frame, body[1]);
+        let mut slot = 0;
+        if self.show_logbook {
+            self.render_logbook(frame, body[slot]);
+            slot += 1;
+        }
+        self.render_wake(frame, body[slot]);
+        slot += 1;
         if self.show_sidebar {
-            self.render_ship(frame, body[2]);
+            self.render_ship(frame, body[slot]);
         }
         self.render_footer(frame, vertical[2]);
+
+        // Float active modal over the live cockpit.
+        if self.pending_approval.is_some() {
+            self.render_approval(frame, area);
+        } else if self.show_help {
+            self.render_help(frame, area);
+        } else if self.palette.is_some() {
+            self.render_palette(frame, area);
+        } else if self.model_picker.is_some() {
+            self.render_model_picker(frame, area);
+        } else if self.show_diff {
+            self.render_diff(frame, area);
+        }
     }
 
     fn render_header(&self, frame: &mut Frame, area: Rect) {
-        let state = if self.running {
-            format!("RUNNING · {}", self.model)
+        let workspace = self
+            .config
+            .root
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("workspace");
+        let status_span = if self.running {
+            Span::styled(
+                format!(" {} running ", self.spinner()),
+                Style::new().bg(SURFACE_RAISED).fg(JADE_BRIGHT).bold(),
+            )
         } else {
-            format!("IDLE · {}", self.model)
+            Span::styled(" ● ready ", Style::new().fg(JADE))
         };
+        let safety_color = if self.config.yolo {
+            ROSE
+        } else if self.config.read_only {
+            AMBER
+        } else {
+            MUTED
+        };
+        let sep = Span::styled(" · ", Style::new().fg(BORDER_SUBTLE));
         let line = Line::from(vec![
+            Span::styled(" ◢ KEEL ", Style::new().bg(JADE).fg(INK).bold()),
+            Span::styled("◣ ", Style::new().fg(RUST).bg(SURFACE)),
             Span::styled(
-                " ⚓ KEEL ",
-                Style::default()
-                    .bg(TEAL)
-                    .fg(Color::Black)
-                    .add_modifier(Modifier::BOLD),
+                truncate(&self.session_title, 28),
+                Style::new().fg(FOAM).bold(),
             ),
-            Span::styled(" ≈ ", Style::default().fg(TEAL)),
-            Span::styled(state, Style::default().fg(Color::White)),
-            Span::styled("  ·  ", Style::default().fg(MUTED)),
+            sep.clone(),
+            status_span,
+            Span::raw(" "),
             Span::styled(
-                truncate(&self.config.root.display().to_string(), 46),
-                Style::default().fg(MUTED),
+                format!(" {} ", self.model),
+                Style::new().bg(SURFACE_RAISED).fg(FOAM),
             ),
-            Span::styled("  ·  ", Style::default().fg(MUTED)),
-            Span::styled(
-                safety_label(&self.config),
-                Style::default().fg(if self.config.yolo { ROSE } else { AMBER }),
-            ),
+            sep.clone(),
+            Span::styled(truncate(workspace, 24), Style::new().fg(MUTED)),
+            sep,
+            Span::styled(safety_label(&self.config), Style::new().fg(safety_color)),
         ]);
-        frame.render_widget(Paragraph::new(line), area);
+        frame.render_widget(
+            Paragraph::new(line).style(Style::default().bg(SURFACE)),
+            area,
+        );
     }
 
     fn render_logbook(&mut self, frame: &mut Frame, area: Rect) {
         let visible = self.filtered_sessions();
+        let focused = self.focus == Focus::Logbook;
         let items: Vec<ListItem> = visible
             .iter()
             .map(|index| {
                 let session = &self.sessions[*index];
                 let selected = *index == self.session_idx;
-                let marker = if selected { "▸ " } else { "  " };
+                let marker = if selected { "▎ " } else { "  " };
                 let first = Line::from(vec![
-                    Span::styled(marker, Style::default().fg(TEAL)),
+                    Span::styled(marker, Style::default().fg(JADE_BRIGHT)),
                     Span::styled(
-                        truncate(&session.title, 24),
+                        truncate(&session.title, 22),
                         Style::default()
-                            .fg(Color::White)
-                            .add_modifier(Modifier::BOLD),
+                            .fg(if selected { FOAM } else { MUTED })
+                            .add_modifier(if selected {
+                                Modifier::BOLD
+                            } else {
+                                Modifier::empty()
+                            }),
                     ),
                 ]);
                 let second = Line::from(vec![Span::styled(
@@ -1200,21 +1275,26 @@ impl App {
             })
             .collect();
         let title = if self.search_active {
-            format!(" LOG BOOK · /{} ", truncate(&self.search_query, 14))
+            format!(" SESSIONS · /{} ", truncate(&self.search_query, 12))
         } else {
-            format!(" LOG BOOK · {} ", visible.len())
+            format!(" SESSIONS · {} ", visible.len())
         };
+        let border_color = if focused { JADE_BRIGHT } else { BORDER_SUBTLE };
         let block = Block::default()
-            .borders(Borders::ALL)
-            .border_style(Style::default().fg(MUTED))
+            .borders(Borders::RIGHT)
+            .border_style(Style::default().fg(border_color))
+            .style(Style::default().bg(SURFACE))
+            .padding(Padding::new(1, 1, 1, 0))
             .title(Span::styled(
                 title,
-                Style::default().fg(TEAL).add_modifier(Modifier::BOLD),
+                Style::default()
+                    .fg(if focused { JADE_BRIGHT } else { MUTED })
+                    .add_modifier(Modifier::BOLD),
             ));
         if items.is_empty() {
             frame.render_widget(
                 Paragraph::new(Line::from(Span::styled(
-                    "No sessions yet.\nPress n to start a wake.",
+                    "No sessions yet.\nPress n to start one.",
                     Style::default().fg(MUTED),
                 )))
                 .block(block)
@@ -1229,11 +1309,7 @@ impl App {
             .unwrap_or(0);
         let list = List::new(items)
             .block(block)
-            .highlight_style(
-                Style::default()
-                    .bg(Color::Rgb(20, 45, 50))
-                    .add_modifier(Modifier::BOLD),
-            )
+            .highlight_style(Style::default().bg(SURFACE_RAISED))
             .highlight_symbol("");
         self.session_state.select(Some(selected));
         frame.render_stateful_widget(list, area, &mut self.session_state);
@@ -1246,59 +1322,94 @@ impl App {
             .split(area);
         let mut lines: Vec<Line<'static>> = Vec::new();
         if self.items.is_empty() {
-            lines.push(Line::from(Span::styled(
-                "⚓ The wake is clear. Type a prompt below.",
-                Style::default().fg(MUTED),
-            )));
+            let m = Style::new().fg(MUTED);
+            let f = Style::new().fg(FOAM);
+            let sb = if self.config.no_sandbox {
+                "sandbox off"
+            } else {
+                "Landlock sandbox"
+            };
+            let kv = |k: &'static str, v: String, c: Color| {
+                Line::from(vec![
+                    Span::styled(format!("  {k:<11}"), m),
+                    Span::styled(v, Style::new().fg(c)),
+                ])
+            };
+            lines.extend([
+                Line::from(""),
+                Line::from(vec![
+                    Span::styled("  ◢", Style::new().fg(JADE_BRIGHT)),
+                    Span::styled("◣  ", Style::new().fg(RUST)),
+                    Span::styled("Keel Code", f.bold()),
+                    Span::styled("  ·  local-first coding agent", m),
+                ]),
+                Line::from(""),
+                kv(
+                    "model",
+                    format!("{}  ({})", self.model, self.base_url),
+                    JADE_BRIGHT,
+                ),
+                kv("workspace", self.config.root.display().to_string(), FOAM),
+                kv(
+                    "safety",
+                    format!("{}  ·  {sb}", safety_label(&self.config)),
+                    RUST_BRIGHT,
+                ),
+                Line::from(""),
+                Line::from(Span::styled(
+                    "  Type a prompt below · Ctrl-P commands · Ctrl-B sessions · ? keys",
+                    m,
+                )),
+            ]);
         }
         for item in &self.items {
             match item {
                 Item::User(text) => {
                     lines.push(Line::from(""));
-                    lines.push(Line::from(Span::styled(
-                        "≈ YOU",
-                        Style::default().fg(SKY).add_modifier(Modifier::BOLD),
-                    )));
-                    push_text(&mut lines, text, Color::White);
+                    lines.push(Line::from(vec![
+                        Span::styled("▎ ", Style::default().fg(JADE_BRIGHT)),
+                        Span::styled(
+                            "you",
+                            Style::default()
+                                .fg(JADE_BRIGHT)
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                    ]));
+                    push_text(&mut lines, text, FOAM);
                 }
                 Item::Assistant(text) => {
-                    lines.push(Line::from(Span::styled(
-                        "⚓ KEEL",
-                        Style::default().fg(TEAL).add_modifier(Modifier::BOLD),
-                    )));
-                    push_text(&mut lines, text, Color::White);
+                    lines.push(Line::from(""));
+                    lines.push(Line::from(vec![
+                        Span::styled("▎ ", Style::new().fg(JADE)),
+                        Span::styled("keel", Style::new().fg(JADE).bold()),
+                    ]));
+                    push_text(&mut lines, text, FOAM);
                 }
                 Item::Reasoning(text) => {
                     if self.show_details {
                         lines.push(Line::from(Span::styled(
-                            "  THINK",
-                            Style::default().fg(MUTED),
+                            "  │ thinking",
+                            Style::default().fg(MUTED).add_modifier(Modifier::ITALIC),
                         )));
                         push_text(&mut lines, text, MUTED);
                     }
                 }
                 Item::ToolCall { name, args } => {
                     lines.push(Line::from(vec![
-                        Span::styled("  ⚓ ", Style::default().fg(TEAL)),
-                        Span::styled(
-                            name.clone(),
-                            Style::default().fg(TEAL).add_modifier(Modifier::BOLD),
-                        ),
-                        Span::styled(
-                            format!("  {}", truncate(args, 90)),
-                            Style::default().fg(MUTED),
-                        ),
+                        Span::styled("  ▸ ", Style::new().fg(RUST)),
+                        Span::styled(name.clone(), Style::new().fg(RUST_BRIGHT).bold()),
+                        Span::styled(format!("  {}", truncate(args, 96)), Style::new().fg(MUTED)),
                     ]));
                 }
                 Item::ToolResult { id, output } => {
                     if self.show_details {
                         lines.push(Line::from(Span::styled(
-                            format!("  ↳ {id}"),
+                            format!("  │ ↳ {id}"),
                             Style::default().fg(MUTED),
                         )));
                         for line in output.lines().take(8) {
                             lines.push(Line::from(Span::styled(
-                                format!("    {}", truncate(line, 100)),
+                                format!("  │   {}", truncate(line, 100)),
                                 Style::default().fg(MUTED),
                             )));
                         }
@@ -1306,23 +1417,37 @@ impl App {
                 }
                 Item::Notice(text) => {
                     lines.push(Line::from(Span::styled(
-                        format!("  ! {}", truncate(text, 120)),
+                        format!("  ▲ {}", truncate(text, 120)),
                         Style::default().fg(AMBER),
                     )));
                 }
                 Item::Veto { tool, reason } => {
                     lines.push(Line::from(Span::styled(
-                        format!("  ⛔ {tool}: {}", truncate(reason, 100)),
+                        format!("  ✕ {tool}: {}", truncate(reason, 100)),
                         Style::default().fg(ROSE).add_modifier(Modifier::BOLD),
                     )));
                 }
             }
         }
-        if let Some(stats) = &self.last_stats {
+        if self.running {
+            lines.push(Line::from(""));
+            let q = if self.pending_prompts.is_empty() {
+                String::new()
+            } else {
+                format!(" · {} queued", self.pending_prompts.len())
+            };
+            lines.push(Line::from(vec![
+                Span::styled(
+                    format!("  {} ", self.spinner()),
+                    Style::new().fg(JADE_BRIGHT).bold(),
+                ),
+                Span::styled(format!("Keel is working…{q}"), Style::new().fg(MUTED)),
+            ]));
+        } else if let Some(stats) = &self.last_stats {
             lines.push(Line::from(""));
             lines.push(Line::from(Span::styled(
                 format!(
-                    "≈ turn complete in {:.1}s · {} tool calls · {} files (+{}/-{})",
+                    "  ─── {:.1}s · {} tools · {} files (+{}/-{})",
                     stats.duration_ms as f64 / 1000.0,
                     stats.tool_calls,
                     stats.modified_files.len(),
@@ -1332,51 +1457,51 @@ impl App {
                 Style::default().fg(MUTED),
             )));
         }
-        let title = format!(
-            " WAKE · {} · {} ",
-            truncate(&self.session_title, 34),
-            self.model
-        );
-        let block = Block::default()
-            .borders(Borders::ALL)
-            .border_style(Style::default().fg(MUTED))
-            .title(Span::styled(
-                title,
-                Style::default().fg(TEAL).add_modifier(Modifier::BOLD),
-            ));
-        let content_height = wrapped_line_count(&lines, chunks[0].width.saturating_sub(2));
-        let paragraph = Paragraph::new(Text::from(lines))
-            .block(block)
-            .wrap(Wrap { trim: false });
-        let max_scroll = content_height.saturating_sub(chunks[0].height.saturating_sub(2) as usize);
+
+        let stream_block = Block::default()
+            .style(Style::default().bg(INK))
+            .padding(Padding::new(2, 2, 1, 0));
+        let inner = stream_block.inner(chunks[0]);
+        let content_height = wrapped_line_count(&lines, inner.width.max(1));
+        let max_scroll = content_height.saturating_sub(inner.height as usize);
         if self.auto_scroll {
             self.message_scroll = max_scroll;
         } else {
             self.message_scroll = self.message_scroll.min(max_scroll);
         }
-        let paragraph = paragraph.scroll((self.message_scroll.min(u16::MAX as usize) as u16, 0));
+        let paragraph = Paragraph::new(Text::from(lines))
+            .block(stream_block)
+            .wrap(Wrap { trim: false })
+            .scroll((self.message_scroll.min(u16::MAX as usize) as u16, 0));
         frame.render_widget(paragraph, chunks[0]);
+        if max_scroll > 0 {
+            let mut sb_state = ScrollbarState::new(max_scroll).position(self.message_scroll);
+            frame.render_stateful_widget(
+                Scrollbar::new(ScrollbarOrientation::VerticalRight)
+                    .thumb_style(Style::default().fg(BORDER_SUBTLE))
+                    .track_style(Style::default().fg(INK)),
+                chunks[0],
+                &mut sb_state,
+            );
+        }
         self.render_composer(frame, chunks[1]);
     }
 
     fn render_composer(&self, frame: &mut Frame, area: Rect) {
         let focused = self.focus == Focus::Composer;
         let input: String = self.input.iter().collect();
-        let accent = if focused { TEAL } else { MUTED };
-        let text = if input.is_empty() {
-            Line::from(vec![
-                Span::styled("⟩ ", Style::default().fg(accent)),
-                Span::styled("Speak to the wake…", Style::default().fg(MUTED)),
-            ])
+        let accent = if focused { JADE_BRIGHT } else { BORDER_SUBTLE };
+        let prompt = Span::styled("❯ ", Style::new().fg(accent).bold());
+        let body = if input.is_empty() {
+            Span::styled("Ask Keel anything…", Style::new().fg(MUTED))
         } else {
-            Line::from(vec![
-                Span::styled("⟩ ", Style::default().fg(accent)),
-                Span::raw(input),
-            ])
+            Span::styled(input, Style::new().fg(FOAM))
         };
+        let text = Line::from(vec![prompt, body]);
         let title = if self.running {
             format!(
-                " WAKE LINE · running{} · Enter queues · x interrupts ",
+                " {} running{} · Enter queues · x interrupts ",
+                self.spinner(),
                 if self.pending_prompts.is_empty() {
                     String::new()
                 } else {
@@ -1384,22 +1509,25 @@ impl App {
                 }
             )
         } else if focused {
-            " WAKE LINE · Enter sends · Esc wake ".to_string()
+            " Enter send · Esc scroll ".to_string()
         } else {
-            " WAKE LINE · i to type ".to_string()
+            " i to type ".to_string()
         };
         let block = Block::default()
             .borders(Borders::ALL)
-            .border_style(Style::default().fg(accent))
-            .title(Span::styled(title, Style::default().fg(accent)));
-        frame.render_widget(Paragraph::new(text).block(block), area);
+            .border_type(BorderType::Rounded)
+            .border_style(Style::new().fg(accent))
+            .style(Style::new().bg(SURFACE))
+            .title_bottom(Line::from(Span::styled(title, Style::new().fg(MUTED))).right_aligned());
+        let composer_area = area.inner(Margin::new(1, 0));
+        frame.render_widget(Paragraph::new(text).block(block), composer_area);
         if focused {
-            let x = area
+            let x = composer_area
                 .x
                 .saturating_add(3)
                 .saturating_add(self.cursor as u16)
-                .min(area.right().saturating_sub(2));
-            let y = area.y.saturating_add(1);
+                .min(composer_area.right().saturating_sub(2));
+            let y = composer_area.y.saturating_add(1);
             frame.set_cursor_position((x, y));
         }
     }
@@ -1436,8 +1564,8 @@ impl App {
         if let Some(stats) = &self.last_stats {
             lines.push(Line::from(""));
             lines.push(Line::from(Span::styled(
-                "LAST TURN",
-                Style::default().fg(TEAL).add_modifier(Modifier::BOLD),
+                " LAST TURN",
+                Style::default().fg(JADE).add_modifier(Modifier::BOLD),
             )));
             lines.push(ship_line(
                 "duration",
@@ -1460,12 +1588,14 @@ impl App {
             if !stats.modified_files.is_empty() {
                 lines.push(Line::from(""));
                 lines.push(Line::from(Span::styled(
-                    "CHANGED",
-                    Style::default().fg(TEAL).add_modifier(Modifier::BOLD),
+                    " CHANGED",
+                    Style::default()
+                        .fg(RUST_BRIGHT)
+                        .add_modifier(Modifier::BOLD),
                 )));
                 for file in stats.modified_files.iter().take(8) {
                     lines.push(Line::from(Span::styled(
-                        format!("  {}", truncate(file, 28)),
+                        format!("  {}", truncate(file, 26)),
                         Style::default().fg(MUTED),
                     )));
                 }
@@ -1474,22 +1604,24 @@ impl App {
         if !self.stderr_tail.is_empty() {
             lines.push(Line::from(""));
             lines.push(Line::from(Span::styled(
-                "STDERR",
+                " STDERR",
                 Style::default().fg(AMBER).add_modifier(Modifier::BOLD),
             )));
             for line in self.stderr_tail.iter().rev().take(5).rev() {
                 lines.push(Line::from(Span::styled(
-                    format!("  {}", truncate(line, 28)),
+                    format!("  {}", truncate(line, 26)),
                     Style::default().fg(MUTED),
                 )));
             }
         }
         let block = Block::default()
-            .borders(Borders::ALL)
-            .border_style(Style::default().fg(MUTED))
+            .borders(Borders::LEFT)
+            .border_style(Style::default().fg(BORDER_SUBTLE))
+            .style(Style::default().bg(SURFACE))
+            .padding(Padding::new(1, 1, 1, 0))
             .title(Span::styled(
                 " SHIP ",
-                Style::default().fg(TEAL).add_modifier(Modifier::BOLD),
+                Style::default().fg(JADE).add_modifier(Modifier::BOLD),
             ));
         frame.render_widget(
             Paragraph::new(Text::from(lines))
@@ -1500,30 +1632,33 @@ impl App {
     }
 
     fn render_footer(&self, frame: &mut Frame, area: Rect) {
-        let hints = match self.focus {
-            Focus::Logbook => {
-                "j/k sessions · Enter load · / search · n new · Tab wake · Ctrl-P palette · q quit"
-            }
-            Focus::Wake => {
-                "j/k scroll · d details · D diff · v ship · i type · n new · Ctrl-P palette · Esc interrupt · q quit"
-            }
-            Focus::Composer => {
-                "Enter send/queue · Esc wake · Ctrl-U clear · Ctrl-C quit"
-            }
-        };
         let line = if let Some(error) = &self.error {
             Line::from(vec![
-                Span::styled(" ! ", Style::default().fg(ROSE)),
+                Span::styled(" ✕ ", Style::default().fg(ROSE)),
                 Span::styled(truncate(error, 110), Style::default().fg(ROSE)),
             ])
         } else {
-            Line::from(vec![
-                Span::styled(truncate(&self.status, 52), Style::default().fg(MUTED)),
-                Span::raw("  "),
-                Span::styled(hints, Style::default().fg(MUTED)),
-            ])
+            let hints = match self.focus {
+                Focus::Logbook => "j/k move|Enter load|/ search|n new|s close|Ctrl-P commands|q quit",
+                Focus::Wake => "i type|j/k scroll|d details|D diff|s sessions|v ship|m model|Ctrl-P commands|? help",
+                Focus::Composer => "Enter send|Esc scroll|Ctrl-B sessions|Ctrl-P commands|Ctrl-C quit",
+            };
+            let mut spans = vec![Span::raw(" ")];
+            for (idx, part) in hints.split('|').enumerate() {
+                if idx > 0 {
+                    spans.push(Span::styled(" · ", Style::new().fg(BORDER_SUBTLE)));
+                }
+                if let Some((key, label)) = part.split_once(' ') {
+                    spans.push(Span::styled(key, Style::new().fg(FOAM).bold()));
+                    spans.push(Span::styled(format!(" {label}"), Style::new().fg(MUTED)));
+                }
+            }
+            Line::from(spans)
         };
-        frame.render_widget(Paragraph::new(line), area);
+        frame.render_widget(
+            Paragraph::new(line).style(Style::default().bg(SURFACE)),
+            area,
+        );
     }
 
     fn render_approval(&self, frame: &mut Frame, area: Rect) {
@@ -1573,11 +1708,11 @@ impl App {
             Line::from(""),
             Line::from(Span::styled(
                 "y / Enter  allow once",
-                Style::default().fg(TEAL),
+                Style::default().fg(JADE_BRIGHT),
             )),
             Line::from(Span::styled(
                 "a          always allow this call",
-                Style::default().fg(SKY),
+                Style::default().fg(RUST_BRIGHT),
             )),
             Line::from(Span::styled("n / Esc    deny", Style::default().fg(ROSE))),
         ];
@@ -1586,10 +1721,7 @@ impl App {
             "The turn stays suspended until you answer.",
             Style::default().fg(MUTED),
         )));
-        let block = Block::default()
-            .borders(Borders::ALL)
-            .border_style(Style::default().fg(AMBER))
-            .title(" APPROVAL REQUIRED ");
+        let block = modal_block(" APPROVAL REQUIRED ", AMBER);
         frame.render_widget(
             Paragraph::new(Text::from(lines))
                 .block(block)
@@ -1618,19 +1750,21 @@ impl App {
             .split(vertical[1]);
         let text = Text::from(vec![
             Line::from(Span::styled(
-                "KEEL WAKE",
-                Style::default().fg(TEAL).add_modifier(Modifier::BOLD),
+                "KEEL CODE",
+                Style::default()
+                    .fg(JADE_BRIGHT)
+                    .add_modifier(Modifier::BOLD),
             )),
-            Line::from("  Tab              cycle Log book → Wake → Wake line"),
+            Line::from("  Tab              cycle visible panes"),
             Line::from("  j / k, ↑ / ↓     move or scroll"),
             Line::from("  Enter            send, or queue while a turn runs"),
             Line::from("  Esc              leave composer, or interrupt a running turn"),
             Line::from("  n                new wake (new session log)"),
-            Line::from("  s                focus the log book"),
-            Line::from("  /                search the log book"),
+            Line::from("  s / Ctrl-B       toggle sessions drawer"),
+            Line::from("  /                search sessions"),
             Line::from("  d                expand reasoning and tool output"),
             Line::from("  D                review the workspace git diff"),
-            Line::from("  v                toggle ship status rail"),
+            Line::from("  v                toggle ship status drawer"),
             Line::from("  m                model picker"),
             Line::from("  Ctrl-P or :      command palette"),
             Line::from("  x                interrupt the running turn"),
@@ -1638,14 +1772,11 @@ impl App {
             Line::from("  q / Ctrl-C       quit"),
             Line::from(""),
             Line::from(Span::styled(
-                "The log book is the source of truth. Closing the TUI does not delete a wake.",
+                "Sessions live in ~/.keel/sessions/. Closing the TUI never deletes a wake.",
                 Style::default().fg(MUTED),
             )),
         ]);
-        let block = Block::default()
-            .borders(Borders::ALL)
-            .border_style(Style::default().fg(TEAL))
-            .title(" Keys ");
+        let block = modal_block(" Keys ", JADE);
         frame.render_widget(
             Paragraph::new(text).block(block).wrap(Wrap { trim: false }),
             horizontal[1],
@@ -1677,8 +1808,8 @@ impl App {
         let actions = self.filtered_palette_actions();
         let mut lines: Vec<Line<'static>> = Vec::new();
         lines.push(Line::from(vec![
-            Span::styled(" ⟩ ", Style::default().fg(TEAL)),
-            Span::styled(palette.query.clone(), Style::default().fg(Color::White)),
+            Span::styled(" ❯ ", Style::default().fg(JADE_BRIGHT)),
+            Span::styled(palette.query.clone(), Style::default().fg(FOAM)),
         ]));
         lines.push(Line::from(""));
         if actions.is_empty() {
@@ -1690,14 +1821,14 @@ impl App {
             for (index, action) in actions.iter().enumerate() {
                 let selected = index == palette.selected;
                 let style = if selected {
-                    Style::default().bg(Color::Rgb(20, 45, 50)).fg(Color::White)
+                    Style::default().bg(SURFACE_RAISED).fg(FOAM)
                 } else {
-                    Style::default().fg(Color::Gray)
+                    Style::default().fg(MUTED)
                 };
                 lines.push(Line::from(vec![
                     Span::styled(
                         if selected { " ▸ " } else { "   " },
-                        Style::default().fg(TEAL),
+                        Style::default().fg(JADE_BRIGHT),
                     ),
                     Span::styled(action.label(), style.add_modifier(Modifier::BOLD)),
                     Span::raw("  "),
@@ -1710,10 +1841,7 @@ impl App {
             "Enter run · ↑/↓ move · Esc close",
             Style::default().fg(MUTED),
         )));
-        let block = Block::default()
-            .borders(Borders::ALL)
-            .border_style(Style::default().fg(TEAL))
-            .title(" Command palette ");
+        let block = modal_block(" Command palette ", JADE);
         frame.render_widget(
             Paragraph::new(Text::from(lines))
                 .block(block)
@@ -1752,13 +1880,13 @@ impl App {
                 let color = if line.starts_with("+++") || line.starts_with("---") {
                     MUTED
                 } else if line.starts_with('+') {
-                    TEAL
+                    JADE_BRIGHT
                 } else if line.starts_with('-') {
                     ROSE
                 } else if line.starts_with("@@") || line.starts_with("diff --git") {
-                    SKY
+                    RUST_BRIGHT
                 } else {
-                    Color::Gray
+                    FOAM
                 };
                 lines.push(Line::from(Span::styled(
                     line.to_string(),
@@ -1771,19 +1899,21 @@ impl App {
             "j/k scroll · PgUp/PgDn page · g/G top/bottom · Esc close",
             Style::default().fg(MUTED),
         )));
-        let content_height = wrapped_line_count(&lines, box_area.width.saturating_sub(2));
+        let content_height = wrapped_line_count(&lines, box_area.width.saturating_sub(4));
         let max_scroll = content_height.saturating_sub(box_area.height.saturating_sub(2) as usize);
         let scroll = self.diff_scroll.min(max_scroll);
-        let block = Block::default()
-            .borders(Borders::ALL)
-            .border_style(Style::default().fg(TEAL))
-            .title(Span::styled(
+        let block = modal_block(
+            Span::styled(
                 format!(
                     " DIFF · {} ",
                     truncate(&self.config.root.display().to_string(), 60)
                 ),
-                Style::default().fg(TEAL).add_modifier(Modifier::BOLD),
-            ));
+                Style::default()
+                    .fg(JADE_BRIGHT)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            JADE,
+        );
         frame.render_widget(
             Paragraph::new(Text::from(lines))
                 .block(block)
@@ -1819,14 +1949,14 @@ impl App {
         for (index, (model, label, base_url)) in KNOWN_MODELS.iter().enumerate() {
             let selected = index == picker.selected;
             let style = if selected {
-                Style::default().bg(Color::Rgb(20, 45, 50)).fg(Color::White)
+                Style::default().bg(SURFACE_RAISED).fg(FOAM)
             } else {
-                Style::default().fg(Color::Gray)
+                Style::default().fg(MUTED)
             };
             lines.push(Line::from(vec![
                 Span::styled(
                     if selected { " ▸ " } else { "   " },
-                    Style::default().fg(TEAL),
+                    Style::default().fg(JADE_BRIGHT),
                 ),
                 Span::styled(*label, style.add_modifier(Modifier::BOLD)),
                 Span::styled(format!("  {model}"), Style::default().fg(MUTED)),
@@ -1841,10 +1971,7 @@ impl App {
             "j/k move · Enter choose · Esc close",
             Style::default().fg(MUTED),
         )));
-        let block = Block::default()
-            .borders(Borders::ALL)
-            .border_style(Style::default().fg(TEAL))
-            .title(" Model / provider ");
+        let block = modal_block(" Model / provider ", JADE);
         frame.render_widget(
             Paragraph::new(Text::from(lines))
                 .block(block)
@@ -1854,10 +1981,20 @@ impl App {
     }
 }
 
+fn modal_block(title: impl Into<Line<'static>>, border: Color) -> Block<'static> {
+    Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(border))
+        .style(Style::default().bg(SURFACE).fg(FOAM))
+        .padding(Padding::horizontal(1))
+        .title(title)
+}
+
 fn ship_line(label: &str, value: &str) -> Line<'static> {
     Line::from(vec![
         Span::styled(format!(" {label:<9}"), Style::default().fg(MUTED)),
-        Span::styled(truncate(value, 20), Style::default().fg(Color::White)),
+        Span::styled(truncate(value, 18), Style::default().fg(FOAM)),
     ])
 }
 
@@ -1880,7 +2017,7 @@ fn push_text(lines: &mut Vec<Line<'static>>, text: &str, color: Color) {
     }
     for line in text.lines() {
         lines.push(Line::from(Span::styled(
-            line.to_string(),
+            format!("  {line}"),
             Style::default().fg(color),
         )));
     }
@@ -2223,7 +2360,7 @@ pub fn pick_workspace(home: &Path) -> Result<Option<PathBuf>> {
                 Paragraph::new(vec![
                     Line::from(Span::styled(
                         "Which project should Keel work in?",
-                        Style::default().fg(TEAL).bold(),
+                        Style::default().fg(JADE_BRIGHT).bold(),
                     )),
                     Line::from(Span::styled(
                         "Click a folder, or use ↑ ↓ and Enter. Type to search or paste a path. Esc quits.",
@@ -2236,7 +2373,8 @@ pub fn pick_workspace(home: &Path) -> Result<Option<PathBuf>> {
                 Paragraph::new(format!("› {filter}▏")).block(
                     Block::default()
                         .borders(Borders::ALL)
-                        .border_style(Style::default().fg(SKY))
+                        .border_type(BorderType::Rounded)
+                        .border_style(Style::default().fg(JADE))
                         .title(" search "),
                 ),
                 input,
@@ -2265,7 +2403,7 @@ pub fn pick_workspace(home: &Path) -> Result<Option<PathBuf>> {
             frame.render_stateful_widget(
                 List::new(items)
                     .block(block)
-                    .highlight_style(Style::default().fg(Color::Black).bg(TEAL))
+                    .highlight_style(Style::default().fg(INK).bg(JADE))
                     .highlight_symbol("▶ "),
                 list,
                 &mut state,
@@ -2475,5 +2613,35 @@ mod tests {
         assert_eq!(stats.tool_calls, 3);
         assert_eq!(stats.modified_files, vec!["src/main.rs"]);
         assert_eq!(stats.estimated_tokens, Some(99));
+    }
+
+    #[test]
+    fn renders_stream_and_toggleable_drawers() {
+        let mut app = App::new(Config {
+            root: PathBuf::from("/tmp/demo-app"),
+            model: "bonsai-9b".into(),
+            base_url: "http://127.0.0.1:8080/v1".into(),
+            ..Default::default()
+        });
+        assert!(!app.show_logbook && !app.show_sidebar);
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 28)).unwrap();
+        let draw = |t: &mut ratatui::Terminal<ratatui::backend::TestBackend>, a: &mut App| {
+            t.draw(|f| a.render(f)).unwrap();
+            t.backend()
+                .buffer()
+                .content()
+                .iter()
+                .map(|c| c.symbol())
+                .collect::<String>()
+        };
+        let idle = draw(&mut term, &mut app);
+        assert!(idle.contains("KEEL") && idle.contains("Keel Code") && !idle.contains("SESSIONS"));
+        app.toggle_logbook();
+        app.show_sidebar = true;
+        app.running = true;
+        let open = draw(&mut term, &mut app);
+        assert!(
+            open.contains("SESSIONS") && open.contains("SHIP") && open.contains("Keel is working")
+        );
     }
 }
