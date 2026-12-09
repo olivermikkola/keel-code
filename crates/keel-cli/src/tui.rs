@@ -33,6 +33,8 @@ const RUST: Color = Color::Rgb(220, 118, 72);
 const RUST_BRIGHT: Color = Color::Rgb(240, 148, 103);
 const AMBER: Color = Color::Rgb(251, 191, 36);
 const ROSE: Color = Color::Rgb(251, 113, 133);
+const DIFF_ADD_BG: Color = Color::Rgb(14, 38, 32);
+const DIFF_DEL_BG: Color = Color::Rgb(45, 20, 26);
 const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 const POLL: Duration = Duration::from_millis(60);
 
@@ -189,6 +191,7 @@ enum Item {
     Reasoning(String),
     ToolCall { name: String, args: String },
     ToolResult { id: String, output: String },
+    FileEdit { path: String, diff: String },
     Notice(String),
     Veto { tool: String, reason: String },
 }
@@ -677,6 +680,20 @@ impl App {
                     .unwrap_or_default()
                     .to_string();
                 self.items.push(Item::ToolResult { id, output });
+                self.auto_scroll = true;
+            }
+            "file_edit" => {
+                let path = value
+                    .get("path")
+                    .and_then(Value::as_str)
+                    .unwrap_or("file")
+                    .to_string();
+                let diff = value
+                    .get("diff")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                self.items.push(Item::FileEdit { path, diff });
                 self.auto_scroll = true;
             }
             "turn_summary" => {
@@ -1383,15 +1400,26 @@ impl App {
                         Span::styled("▎ ", Style::new().fg(JADE)),
                         Span::styled("keel", Style::new().fg(JADE).bold()),
                     ]));
-                    push_text(&mut lines, text, FOAM);
+                    push_markdown(&mut lines, text);
                 }
                 Item::Reasoning(text) => {
                     if self.show_details {
                         lines.push(Line::from(Span::styled(
                             "  │ thinking",
-                            Style::default().fg(MUTED).add_modifier(Modifier::ITALIC),
+                            Style::new().fg(MUTED).italic(),
                         )));
-                        push_text(&mut lines, text, MUTED);
+                        for line in text.lines() {
+                            lines.push(Line::from(vec![
+                                Span::styled("  │ ", Style::new().fg(BORDER_SUBTLE)),
+                                Span::styled(line.to_string(), Style::new().fg(MUTED).italic()),
+                            ]));
+                        }
+                    } else {
+                        let count = text.lines().count().max(1);
+                        lines.push(Line::from(Span::styled(
+                            format!("  ◇ thought ({count} lines · press d to expand)"),
+                            Style::new().fg(MUTED),
+                        )));
                     }
                 }
                 Item::ToolCall { name, args } => {
@@ -1405,15 +1433,29 @@ impl App {
                     if self.show_details {
                         lines.push(Line::from(Span::styled(
                             format!("  │ ↳ {id}"),
-                            Style::default().fg(MUTED),
+                            Style::new().fg(MUTED),
                         )));
-                        for line in output.lines().take(8) {
-                            lines.push(Line::from(Span::styled(
-                                format!("  │   {}", truncate(line, 100)),
-                                Style::default().fg(MUTED),
-                            )));
+                        for line in output.lines().take(16) {
+                            lines.push(Line::from(vec![
+                                Span::styled("  │   ", Style::new().fg(BORDER_SUBTLE)),
+                                Span::styled(truncate(line, 110), Style::new().fg(MUTED)),
+                            ]));
                         }
+                    } else if let Some(first) = output.lines().find(|l| !l.trim().is_empty()) {
+                        let total = output.lines().count();
+                        let extra = if total > 1 {
+                            format!(" (+{} lines)", total - 1)
+                        } else {
+                            String::new()
+                        };
+                        lines.push(Line::from(Span::styled(
+                            format!("  └ {}{extra}", truncate(first.trim(), 78)),
+                            Style::new().fg(MUTED),
+                        )));
                     }
+                }
+                Item::FileEdit { path, diff } => {
+                    push_inline_diff(&mut lines, path, diff, self.show_details);
                 }
                 Item::Notice(text) => {
                     lines.push(Line::from(Span::styled(
@@ -2021,6 +2063,196 @@ fn push_text(lines: &mut Vec<Line<'static>>, text: &str, color: Color) {
             Style::default().fg(color),
         )));
     }
+}
+
+fn push_markdown(lines: &mut Vec<Line<'static>>, text: &str) {
+    if text.is_empty() {
+        lines.push(Line::from(""));
+        return;
+    }
+    let mut in_code = false;
+    for raw in text.lines() {
+        let trimmed = raw.trim_start();
+        if let Some(rest) = trimmed.strip_prefix("```") {
+            if !in_code {
+                in_code = true;
+                let lang = rest.trim();
+                let header = if lang.is_empty() {
+                    "  ╭─ code".to_string()
+                } else {
+                    format!("  ╭─ {lang}")
+                };
+                lines.push(Line::from(Span::styled(
+                    header,
+                    Style::new().fg(RUST_BRIGHT).bold(),
+                )));
+            } else {
+                in_code = false;
+                lines.push(Line::from(Span::styled(
+                    "  ╰────────────────────",
+                    Style::new().fg(BORDER_SUBTLE),
+                )));
+            }
+            continue;
+        }
+        if in_code {
+            lines.push(Line::from(vec![
+                Span::styled("  │ ", Style::new().fg(BORDER_SUBTLE)),
+                Span::styled(format!(" {raw} "), Style::new().bg(SURFACE).fg(FOAM)),
+            ]));
+            continue;
+        }
+        if matches!(trimmed, "---" | "***" | "___") {
+            lines.push(Line::from(Span::styled(
+                "  ────────────────────────",
+                Style::new().fg(BORDER_SUBTLE),
+            )));
+        } else if let Some(h) = trimmed.strip_prefix("### ") {
+            lines.push(Line::from(Span::styled(
+                format!("  {h}"),
+                Style::new().fg(RUST_BRIGHT).bold(),
+            )));
+        } else if let Some(h) = trimmed.strip_prefix("## ") {
+            lines.push(Line::from(Span::styled(
+                format!("  {h}"),
+                Style::new().fg(JADE).bold(),
+            )));
+        } else if let Some(h) = trimmed.strip_prefix("# ") {
+            lines.push(Line::from(Span::styled(
+                format!("  {h}"),
+                Style::new().fg(JADE_BRIGHT).bold(),
+            )));
+        } else if let Some(q) = trimmed.strip_prefix("> ") {
+            lines.push(Line::from(vec![
+                Span::styled("  │ ", Style::new().fg(JADE)),
+                Span::styled(q.to_string(), Style::new().fg(MUTED).italic()),
+            ]));
+        } else if let Some(item) = trimmed
+            .strip_prefix("- ")
+            .or_else(|| trimmed.strip_prefix("* "))
+        {
+            let indent = raw.len().saturating_sub(trimmed.len());
+            let mut spans = vec![Span::styled(
+                format!("  {}• ", " ".repeat(indent)),
+                Style::new().fg(JADE),
+            )];
+            spans.extend(parse_inline_spans(item, Style::new().fg(FOAM)));
+            lines.push(Line::from(spans));
+        } else {
+            let mut spans = vec![Span::raw("  ")];
+            spans.extend(parse_inline_spans(raw, Style::new().fg(FOAM)));
+            lines.push(Line::from(spans));
+        }
+    }
+    if in_code {
+        lines.push(Line::from(Span::styled(
+            "  ╰────────────────────",
+            Style::new().fg(BORDER_SUBTLE),
+        )));
+    }
+}
+
+fn parse_inline_spans(text: &str, base: Style) -> Vec<Span<'static>> {
+    let mut spans = Vec::new();
+    let mut rest = text;
+    let mut buf = String::new();
+    let flush = |buf: &mut String, spans: &mut Vec<Span<'static>>| {
+        if !buf.is_empty() {
+            spans.push(Span::styled(std::mem::take(buf), base));
+        }
+    };
+    while !rest.is_empty() {
+        if let Some(after) = rest.strip_prefix('`') {
+            if let Some(end) = after.find('`') {
+                flush(&mut buf, &mut spans);
+                spans.push(Span::styled(
+                    format!(" {} ", &after[..end]),
+                    Style::new().bg(SURFACE_RAISED).fg(JADE_BRIGHT),
+                ));
+                rest = &after[end + 1..];
+                continue;
+            }
+        }
+        if let Some(after) = rest.strip_prefix("**") {
+            if let Some(end) = after.find("**") {
+                if end > 0 {
+                    flush(&mut buf, &mut spans);
+                    spans.push(Span::styled(after[..end].to_string(), base.bold()));
+                    rest = &after[end + 2..];
+                    continue;
+                }
+            }
+        }
+        if let Some(after) = rest.strip_prefix('*') {
+            if !after.starts_with('*') && !after.starts_with(' ') {
+                if let Some(end) = after.find('*') {
+                    if end > 0 {
+                        flush(&mut buf, &mut spans);
+                        spans.push(Span::styled(after[..end].to_string(), base.italic()));
+                        rest = &after[end + 1..];
+                        continue;
+                    }
+                }
+            }
+        }
+        let ch = rest.chars().next().unwrap();
+        buf.push(ch);
+        rest = &rest[ch.len_utf8()..];
+    }
+    flush(&mut buf, &mut spans);
+    spans
+}
+
+fn push_inline_diff(lines: &mut Vec<Line<'static>>, path: &str, diff: &str, expanded: bool) {
+    let mut added = 0usize;
+    let mut removed = 0usize;
+    let body: Vec<&str> = diff
+        .lines()
+        .filter(|l| !l.starts_with("--- ") && !l.starts_with("+++ "))
+        .collect();
+    for line in &body {
+        if line.starts_with('+') {
+            added += 1;
+        } else if line.starts_with('-') {
+            removed += 1;
+        }
+    }
+    lines.push(Line::from(vec![
+        Span::styled("  ╭─ ", Style::new().fg(BORDER_SUBTLE)),
+        Span::styled("edit ", Style::new().fg(RUST_BRIGHT).bold()),
+        Span::styled(path.to_string(), Style::new().fg(FOAM).bold()),
+        Span::styled(format!("  +{added}"), Style::new().fg(JADE_BRIGHT)),
+        Span::styled(format!(" -{removed}"), Style::new().fg(ROSE)),
+    ]));
+    let limit = if expanded { body.len() } else { 20 };
+    for line in body.iter().take(limit) {
+        let style = if line.starts_with('+') {
+            Style::new().bg(DIFF_ADD_BG).fg(JADE_BRIGHT)
+        } else if line.starts_with('-') {
+            Style::new().bg(DIFF_DEL_BG).fg(ROSE)
+        } else if line.starts_with("@@") {
+            Style::new().bg(SURFACE).fg(RUST_BRIGHT)
+        } else {
+            Style::new().bg(SURFACE).fg(MUTED)
+        };
+        lines.push(Line::from(vec![
+            Span::styled("  │ ", Style::new().fg(BORDER_SUBTLE)),
+            Span::styled(format!(" {} ", truncate(line, 112)), style),
+        ]));
+    }
+    if body.len() > limit {
+        lines.push(Line::from(Span::styled(
+            format!(
+                "  │ … {} more lines (press d to expand)",
+                body.len() - limit
+            ),
+            Style::new().fg(MUTED),
+        )));
+    }
+    lines.push(Line::from(Span::styled(
+        "  ╰────────────────────",
+        Style::new().fg(BORDER_SUBTLE),
+    )));
 }
 
 fn wrapped_line_count(lines: &[Line], width: u16) -> usize {
@@ -2643,5 +2875,46 @@ mod tests {
         assert!(
             open.contains("SESSIONS") && open.contains("SHIP") && open.contains("Keel is working")
         );
+    }
+
+    #[test]
+    fn renders_markdown_and_inline_file_edit_diff() {
+        let mut lines = Vec::new();
+        push_markdown(
+            &mut lines,
+            "# Heading\n- **bold** and `code` and *ital*\n```rust\nfn main() {}\n```",
+        );
+        let joined: String = lines
+            .iter()
+            .map(|l| l.to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(joined.contains("Heading"));
+        assert!(joined.contains("• bold and  code  and ital"));
+        assert!(joined.contains("╭─ rust"));
+        assert!(joined.contains("fn main() {}"));
+
+        let mut app = App::new(Config {
+            root: PathBuf::from("/tmp/demo-app"),
+            model: "bonsai-9b".into(),
+            base_url: "http://127.0.0.1:8080/v1".into(),
+            ..Default::default()
+        });
+        app.handle_agent_line(
+            r#"{"type":"file_edit","path":"src/lib.rs","diff":"--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1,1 +1,1 @@\n-old\n+new\n"}"#,
+        );
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 24)).unwrap();
+        term.draw(|f| app.render(f)).unwrap();
+        let screen: String = term
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(screen.contains("edit src/lib.rs"));
+        assert!(screen.contains("+1 -1"));
+        assert!(screen.contains("-old"));
+        assert!(screen.contains("+new"));
     }
 }
