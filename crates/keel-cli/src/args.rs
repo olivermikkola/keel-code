@@ -40,6 +40,8 @@ pub const VALUE_OPTS: &[&str] = &[
     "--verify",
     "--model",
     "--base-url",
+    "--subagent-model",
+    "--subagent-base-url",
     "--api-key",
     "--runs",
     "--candidates",

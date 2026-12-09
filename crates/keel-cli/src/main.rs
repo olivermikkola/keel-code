@@ -30,7 +30,7 @@ use keel_agent::{
     repomap::{RepoMap, RepoMapPlugin},
     sandbox::LandlockPlugin,
     speculate::{SpeculatePlugin, SpeculationConfig, SpeculationEngine},
-    subagent::{run_subagent, SubagentPlugin, SubagentRole},
+    subagent::{run_subagent, SubagentLlmPlugin, SubagentPlugin, SubagentRole},
     tools::BuiltinToolsPlugin,
     vfs::{TransactionalVfs, VfsMode, VfsPlugin},
     Agent, AllowAll, ApprovalPolicy, Approver, ApproverPlugin, FlightRecorder,
@@ -1854,6 +1854,10 @@ fn main() -> anyhow::Result<()> {
         .unwrap_or(2);
     let cascade_model_opt =
         take_opt(&mut args, "--cascade").or_else(|| std::env::var("KEEL_CASCADE_MODEL").ok());
+    let subagent_model_opt =
+        take_opt(&mut args, "--subagent-model").or_else(|| env_non_empty("KEEL_SUBAGENT_MODEL"));
+    let subagent_base_url_opt = take_opt(&mut args, "--subagent-base-url")
+        .or_else(|| env_non_empty("KEEL_SUBAGENT_BASE_URL"));
     let apply_winner = take_flag(&mut args, "--apply");
     let handoff_opt = take_opt(&mut args, "--handoff");
     let sentinel_opt = take_opt(&mut args, "--sentinel");
@@ -2099,7 +2103,7 @@ fn main() -> anyhow::Result<()> {
         let frontier: Arc<dyn Llm> = Arc::new(OpenAiCompat {
             base_url: std::env::var("KEEL_CASCADE_URL")
                 .unwrap_or_else(|_| "https://api.deepseek.com".into()),
-            api_key: api_key_opt,
+            api_key: api_key_opt.clone(),
             model: frontier_model,
             enable_thinking: Some(true),
             sentinel: Some(streaming_sentinel.clone()),
@@ -2341,6 +2345,26 @@ fn main() -> anyhow::Result<()> {
             verify_command: verify_cmd.clone(),
         })
     });
+    let _p_subagent_llm =
+        (subagent_model_opt.is_some() || subagent_base_url_opt.is_some()).then(|| {
+            let worker_llm: Arc<dyn Llm> = Arc::new(OpenAiCompat {
+                base_url: subagent_base_url_opt
+                    .clone()
+                    .unwrap_or_else(|| base_url.clone()),
+                api_key: api_key_opt.clone(),
+                model: subagent_model_opt
+                    .clone()
+                    .unwrap_or_else(|| model_name.clone()),
+                enable_thinking: std::env::var("KEEL_SUBAGENT_THINKING")
+                    .or_else(|_| std::env::var("KEEL_THINKING"))
+                    .ok()
+                    .map(|v| v != "0"),
+                sentinel: None,
+                prewarm: None,
+                cancel: Some(cancel.clone()),
+            });
+            ctx.mount(&SubagentLlmPlugin(worker_llm))
+        });
     let _p_subagent = plugin_profile.has("subagent").then(|| {
         ctx.mount(&SubagentPlugin {
             root: root.clone(),
