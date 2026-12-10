@@ -50,6 +50,14 @@ pub enum SubagentRole {
 }
 
 impl SubagentRole {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Researcher => "researcher",
+            Self::Navigator => "navigator",
+            Self::Auditor => "auditor",
+        }
+    }
+
     pub fn from_str_lossy(s: &str) -> Self {
         match s.trim().to_ascii_lowercase().as_str() {
             "navigator" | "nav" | "map" => Self::Navigator,
@@ -179,6 +187,7 @@ pub fn run_subagent(
                 Some(p) => format!("{p}\n\n[Note: subagent terminated: {e:#}]"),
                 None => format!("failed: {e:#}"),
             };
+            child_ctx.emit(&SubagentEnd(answer.clone()));
             Ok(SubagentReport {
                 prompt: prompt.to_string(),
                 role,
@@ -191,12 +200,29 @@ pub fn run_subagent(
     }
 }
 
+fn subagent_label(role: SubagentRole, prompt: &str) -> String {
+    let compact: String = prompt.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut chars = compact.chars();
+    let summary: String = chars.by_ref().take(80).collect();
+    let summary = if chars.next().is_some() {
+        format!("{summary}…")
+    } else {
+        summary
+    };
+    if summary.is_empty() {
+        role.as_str().to_string()
+    } else {
+        format!("{}: {}", role.as_str(), summary)
+    }
+}
+
 /// The model-facing delegation tool.
 pub struct SubagentTool {
     pub root: PathBuf,
     pub llm: Arc<dyn Llm>,
     pub landlock_enabled: bool,
     pub cancel_token: Option<CancelToken>,
+    pub parent_ctx: Option<Context>,
 }
 
 impl Tool for SubagentTool {
@@ -240,8 +266,12 @@ impl Tool for SubagentTool {
             .map(SubagentRole::from_str_lossy)
             .unwrap_or(SubagentRole::Researcher);
         let max_steps = a["max_steps"].as_u64().unwrap_or(8).clamp(1, 15) as usize;
+        let label = subagent_label(role, prompt);
+        if let Some(ref parent) = self.parent_ctx {
+            parent.emit(&SubagentStart(label.clone()));
+        }
 
-        let rep = run_subagent(
+        let res = run_subagent(
             &self.root,
             self.llm.clone(),
             prompt,
@@ -249,7 +279,11 @@ impl Tool for SubagentTool {
             max_steps,
             self.landlock_enabled,
             self.cancel_token.clone(),
-        )?;
+        );
+        if let Some(ref parent) = self.parent_ctx {
+            parent.emit(&SubagentEnd(label));
+        }
+        let rep = res?;
 
         if rep.success {
             Ok(format!(
@@ -302,6 +336,7 @@ impl Plugin for SubagentPlugin {
             llm,
             landlock_enabled: self.landlock_enabled,
             cancel_token: cancel,
+            parent_ctx: Some(scope.context().clone()),
         }));
         scope.provide(reg);
     }
@@ -332,6 +367,7 @@ mod tests {
             llm,
             landlock_enabled: false,
             cancel_token: None,
+            parent_ctx: None,
         };
 
         let out = tool.run(&json!({"prompt": "find the secret"})).unwrap();
@@ -530,6 +566,72 @@ mod tests {
         assert!(tool_msgs[0].contains("worker:alpha"));
         assert!(tool_msgs[1].contains("worker:beta"));
         assert!(tool_msgs[2].contains("worker:gamma"));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn subagent_plugin_emits_parent_lifecycle_events() {
+        struct Collector(Arc<Mutex<Vec<(String, String)>>>);
+        impl Plugin for Collector {
+            fn name(&self) -> &str {
+                "test-subagent-collector"
+            }
+            fn apply(&self, s: &mut Scope) {
+                let starts = self.0.clone();
+                s.on::<SubagentStart, _>(move |ev| {
+                    starts.lock().unwrap().push(("start".into(), ev.0.clone()));
+                });
+                let ends = self.0.clone();
+                s.on::<SubagentEnd, _>(move |ev| {
+                    ends.lock().unwrap().push(("end".into(), ev.0.clone()));
+                });
+            }
+        }
+
+        let llm: Arc<dyn Llm> = Arc::new(ScriptLlm(Mutex::new(vec![
+            Message::Assistant {
+                text: String::new(),
+                tool_calls: vec![crate::ToolCall {
+                    id: "sub-1".into(),
+                    name: "subagent".into(),
+                    args: json!({"prompt": "inspect   auth\nflow", "role": "auditor"}),
+                }],
+            },
+            Message::Assistant {
+                text: "checked auth".into(),
+                tool_calls: vec![],
+            },
+            Message::Assistant {
+                text: "all good".into(),
+                tool_calls: vec![],
+            },
+        ])));
+
+        let root = std::env::temp_dir().join(format!("keel-sub-ev-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let ctx = Context::new();
+        let _p_col = ctx.mount(&Collector(events.clone()));
+        let _p_llm = ctx.mount(&LlmPlugin(llm));
+        let _p_app = ctx.mount(&ApproverPlugin(Arc::new(ReadOnly)));
+        let _p_log = ctx.mount(&SessionLogPlugin(SessionLog::none()));
+        let _p_sub = ctx.mount(&SubagentPlugin {
+            root: root.clone(),
+            landlock_enabled: false,
+        });
+
+        let mut history = Vec::new();
+        let ans = Agent::run_from_context(&ctx, &mut history, "audit auth", 4).unwrap();
+        assert_eq!(ans, "all good");
+
+        let recorded = events.lock().unwrap().clone();
+        assert_eq!(
+            recorded,
+            vec![
+                ("start".into(), "auditor: inspect auth flow".into()),
+                ("end".into(), "auditor: inspect auth flow".into()),
+            ]
+        );
         let _ = std::fs::remove_dir_all(root);
     }
 }

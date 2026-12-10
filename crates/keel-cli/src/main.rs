@@ -197,6 +197,26 @@ impl Plugin for JsonPrinter {
             );
             let _ = std::io::stdout().flush();
         });
+        s.on::<keel_agent::subagent::SubagentStart, _>(|ev| {
+            println!(
+                "{}",
+                serde_json::json!({
+                    "type": "subagent_start",
+                    "label": ev.0,
+                })
+            );
+            let _ = std::io::stdout().flush();
+        });
+        s.on::<keel_agent::subagent::SubagentEnd, _>(|ev| {
+            println!(
+                "{}",
+                serde_json::json!({
+                    "type": "subagent_end",
+                    "label": ev.0,
+                })
+            );
+            let _ = std::io::stdout().flush();
+        });
     }
 }
 

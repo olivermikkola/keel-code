@@ -302,3 +302,181 @@ fn acp_stdio_session_streams_updates_and_honors_permissions() {
     server.join().unwrap();
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn json_and_acp_emit_subagent_lifecycle_events() {
+    fn spawn_subagent_mock_server() -> (std::net::SocketAddr, std::thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            for round in 0..3 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut length = 0usize;
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    if line == "\r\n" {
+                        break;
+                    }
+                    if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        length = value.trim().parse::<usize>().unwrap();
+                    }
+                }
+                let mut body = vec![0; length];
+                reader.read_exact(&mut body).unwrap();
+                let delta = match round {
+                    0 => {
+                        json!({"tool_calls":[{"index":0,"id":"call-sub-1","function":{"name":"subagent","arguments":"{\"prompt\":\"inspect auth\",\"role\":\"researcher\"}"}}]})
+                    }
+                    1 => json!({"content":"auth looks solid"}),
+                    _ => json!({"content":"Parent done."}),
+                };
+                let sse = format!(
+                    "data: {}\n\ndata: [DONE]\n\n",
+                    json!({"choices":[{"delta":delta}]})
+                );
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse}",
+                    sse.len()
+                )
+                .unwrap();
+                stream.flush().unwrap();
+            }
+        });
+        (address, handle)
+    }
+
+    // 1. Verify `keel run --json` emits subagent_start and subagent_end.
+    let root = std::env::temp_dir().join(format!("keel-subagent-json-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    let (addr, server) = spawn_subagent_mock_server();
+    let out = Command::new(env!("CARGO_BIN_EXE_keel"))
+        .args(["run", "--json", "--root"])
+        .arg(&root)
+        .args([
+            "--model",
+            "sub-test",
+            "--api-key",
+            "test-only-placeholder",
+            "--base-url",
+            &format!("http://{addr}/v1"),
+            "check auth",
+        ])
+        .env("KEEL_MAX_CONTEXT_TOKENS", "16384")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let events: Vec<Value> = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|l| serde_json::from_str(l).ok())
+        .collect();
+    assert!(
+        events
+            .iter()
+            .any(|e| e["type"] == "subagent_start" && e["label"] == "researcher: inspect auth"),
+        "expected subagent_start in NDJSON: {events:?}"
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| e["type"] == "subagent_end" && e["label"] == "researcher: inspect auth"),
+        "expected subagent_end in NDJSON: {events:?}"
+    );
+    server.join().unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+
+    // 2. Verify `keel --acp` emits subagent_start and subagent_end updates.
+    let root = std::env::temp_dir().join(format!("keel-subagent-acp-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    let (addr, server) = spawn_subagent_mock_server();
+    let child = Command::new(env!("CARGO_BIN_EXE_keel"))
+        .args(["--acp", "--root"])
+        .arg(&root)
+        .args([
+            "--model",
+            "sub-test",
+            "--api-key",
+            "test-only-placeholder",
+            "--base-url",
+            &format!("http://{addr}/v1"),
+        ])
+        .env("KEEL_MAX_CONTEXT_TOKENS", "16384")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut child = ChildGuard(child);
+    let mut stdin = child.0.stdin.take().unwrap();
+    let stdout = child.0.stdout.take().unwrap();
+    let (tx, rx) = mpsc::channel();
+    let reader = std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines() {
+            if tx.send(line.unwrap()).is_err() {
+                break;
+            }
+        }
+    });
+    writeln!(
+        stdin,
+        "{}",
+        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1}})
+    )
+    .unwrap();
+    let _ = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+    writeln!(
+        stdin,
+        "{}",
+        json!({"jsonrpc":"2.0","id":2,"method":"session/new","params":{}})
+    )
+    .unwrap();
+    let new_sess: Value =
+        serde_json::from_str(&rx.recv_timeout(Duration::from_secs(10)).unwrap()).unwrap();
+    let sid = new_sess["result"]["sessionId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    writeln!(
+        stdin,
+        "{}",
+        json!({"jsonrpc":"2.0","id":3,"method":"session/prompt","params":{"sessionId":sid,"prompt":[{"type":"text","text":"check auth"}]}})
+    )
+    .unwrap();
+    let mut updates = Vec::new();
+    loop {
+        let msg: Value =
+            serde_json::from_str(&rx.recv_timeout(Duration::from_secs(15)).unwrap()).unwrap();
+        if msg["method"] == "session/update" {
+            updates.push(msg);
+        } else if msg["id"] == 3 {
+            assert_eq!(msg["result"]["stopReason"], "end_turn");
+            break;
+        }
+    }
+    drop(stdin);
+    let status = child.0.wait().unwrap();
+    reader.join().unwrap();
+    assert!(status.success());
+    assert!(
+        updates.iter().any(|u| {
+            u["params"]["update"]["sessionUpdate"] == "subagent_start"
+                && u["params"]["update"]["label"] == "researcher: inspect auth"
+        }),
+        "expected ACP subagent_start: {updates:?}"
+    );
+    assert!(
+        updates.iter().any(|u| {
+            u["params"]["update"]["sessionUpdate"] == "subagent_end"
+                && u["params"]["update"]["label"] == "researcher: inspect auth"
+        }),
+        "expected ACP subagent_end: {updates:?}"
+    );
+    server.join().unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+}
