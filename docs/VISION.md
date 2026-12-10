@@ -39,8 +39,11 @@ GUI, not a second coding agent.
 
 ## Today vs. the vision
 
-Honest status: Desktop's Code mode currently defaults to its own built-in
-harness (`keel-core`) and can pass prompts through to an installed `keel` CLI
-as a one-shot subprocess. Driving the Keel CLI properly — streaming, approvals
-in the GUI, shared resumable sessions — is the direction this document fixes.
-It is not finished yet.
+Honest status: Desktop's Code mode now defaults to Keel Code when `keel` is on
+`PATH`, driving `keel --acp` over stdio for streaming text/thoughts/tool calls,
+GUI permission approvals (`session/request_permission`), Stop (`session/cancel`),
+diff projection, turn summaries, and shared resumable JSONL session logs (with
+automatic fallback to `keel run --json` for older CLIs, and the built-in
+`keel-core` harness still available when `keel` is not installed). Remaining
+parity work focuses on richer shared context/subagent visibility and keeping
+the two surfaces in lockstep.

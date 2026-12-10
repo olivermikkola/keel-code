@@ -3638,6 +3638,27 @@ impl Plugin for AcpEventSink {
         s.on::<keel_agent::FileEdit, _>(move |fe| {
             st.emit_update(json!({"sessionUpdate":"tool_call_update","toolCallId":fe.tool_call_id.as_deref().unwrap_or(""),"status":"completed","content":[{"type":"diff","path":fe.path,"diff":fe.diff}]}));
         });
+        let st = self.0.clone();
+        s.on::<keel_agent::TurnSummary, _>(move |summary| {
+            st.emit_update(json!({
+                "sessionUpdate": "turn_summary",
+                "summary": summary,
+            }));
+        });
+        let st = self.0.clone();
+        s.on::<keel_agent::subagent::SubagentStart, _>(move |ev| {
+            st.emit_update(json!({
+                "sessionUpdate": "subagent_start",
+                "label": ev.0,
+            }));
+        });
+        let st = self.0.clone();
+        s.on::<keel_agent::subagent::SubagentEnd, _>(move |ev| {
+            st.emit_update(json!({
+                "sessionUpdate": "subagent_end",
+                "label": ev.0,
+            }));
+        });
     }
 }
 
