@@ -48,9 +48,9 @@ Do not extend these. Bug fixes need the `frozen-ok` label from Oliver:
 
 Stdout is one JSON object per line. Common types: `capabilities`, `text`,
 `reasoning`, `tool_call`, `tool_result`, `file_edit`, `approval_request`,
-`turn_summary`, `done`. `file_edit` is emitted when `write_file` /
-`edit_file` / `patch_file` apply (including `--shadow`), with `path` + unified
-`diff` for Desktop Diff projection.
+`subagent_start`, `subagent_end`, `turn_summary`, `done`. `file_edit` is emitted
+when `write_file` / `edit_file` / `patch_file` apply (including `--shadow`),
+with `path` + unified `diff` for Desktop Diff projection.
 
 ## Safety
 
