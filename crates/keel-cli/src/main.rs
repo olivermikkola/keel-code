@@ -2115,6 +2115,7 @@ fn main() -> anyhow::Result<()> {
         api_key: api_key_opt.clone(),
         model: model_name.clone(),
         enable_thinking: std::env::var("KEEL_THINKING").ok().map(|v| v != "0"),
+        thinking_budget: thinking_budget_from_env(),
         sentinel: Some(streaming_sentinel.clone()),
         prewarm: (!bench_mode).then_some(prewarm_engine.clone()),
         cancel: Some(cancel.clone()),
@@ -2126,6 +2127,7 @@ fn main() -> anyhow::Result<()> {
             api_key: api_key_opt.clone(),
             model: frontier_model,
             enable_thinking: Some(true),
+            thinking_budget: thinking_budget_from_env(),
             sentinel: Some(streaming_sentinel.clone()),
             prewarm: (!bench_mode).then_some(prewarm_engine.clone()),
             cancel: Some(cancel.clone()),
@@ -2379,6 +2381,7 @@ fn main() -> anyhow::Result<()> {
                     .or_else(|_| std::env::var("KEEL_THINKING"))
                     .ok()
                     .map(|v| v != "0"),
+                thinking_budget: thinking_budget_from_env(),
                 sentinel: None,
                 prewarm: None,
                 cancel: Some(cancel.clone()),
@@ -3207,6 +3210,23 @@ fn load_cli_config_from(path: &std::path::Path) -> anyhow::Result<CliConfig> {
     })
 }
 
+/// Default cap on hidden reasoning per reply, in tokens. See `KEEL_THINKING_BUDGET`.
+const DEFAULT_THINKING_BUDGET: u32 = 1024;
+
+/// `KEEL_THINKING_BUDGET`: a token count, or `0`/`off` for no cap. Unset uses
+/// [`DEFAULT_THINKING_BUDGET`].
+fn thinking_budget_from_env() -> Option<u32> {
+    parse_thinking_budget(std::env::var("KEEL_THINKING_BUDGET").ok().as_deref())
+}
+
+fn parse_thinking_budget(raw: Option<&str>) -> Option<u32> {
+    match raw.map(str::trim) {
+        None | Some("") => Some(DEFAULT_THINKING_BUDGET),
+        Some(v) if v == "0" || v.eq_ignore_ascii_case("off") => None,
+        Some(v) => v.parse().ok().or(Some(DEFAULT_THINKING_BUDGET)),
+    }
+}
+
 fn load_cli_config() -> anyhow::Result<CliConfig> {
     let base = std::env::var_os("KEEL_HOME")
         .or_else(|| std::env::var_os("HOME"))
@@ -4005,7 +4025,8 @@ fn run_acp_stdio(
 #[cfg(test)]
 mod tests {
     use super::{
-        load_cli_config_from, local_addr_from_url, resolve_provider_settings_with_probe, CliConfig,
+        load_cli_config_from, local_addr_from_url, parse_thinking_budget,
+        resolve_provider_settings_with_probe, CliConfig, DEFAULT_THINKING_BUDGET,
     };
 
     #[test]
@@ -4149,5 +4170,21 @@ mod tests {
             Some(vec!["plan".to_string(), "checkpoint".to_string()])
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn thinking_budget_env_values() {
+        assert_eq!(parse_thinking_budget(None), Some(DEFAULT_THINKING_BUDGET));
+        assert_eq!(
+            parse_thinking_budget(Some("")),
+            Some(DEFAULT_THINKING_BUDGET)
+        );
+        assert_eq!(parse_thinking_budget(Some("2048")), Some(2048));
+        assert_eq!(parse_thinking_budget(Some("0")), None);
+        assert_eq!(parse_thinking_budget(Some("OFF")), None);
+        assert_eq!(
+            parse_thinking_budget(Some("lots")),
+            Some(DEFAULT_THINKING_BUDGET)
+        );
     }
 }
