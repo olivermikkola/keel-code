@@ -261,6 +261,9 @@ impl SandboxPolicy {
             let mut prepared = self.prepared_ruleset()?;
             let mut cmd = std::process::Command::new("sh");
             cmd.arg("-c").arg(cmd_str).current_dir(root);
+            if enabled {
+                git_env_for_sandbox(&mut cmd);
+            }
             unsafe {
                 cmd.pre_exec(move || {
                     let Some(ruleset) = prepared.take() else {
@@ -394,6 +397,50 @@ impl SandboxPolicy {
         }
         anyhow::bail!("In-process Landlock confinement is Linux-only; use build_shell_command")
     }
+}
+
+/// Inside the Landlock sandbox the home folder is unreadable, so git can't
+/// read `~/.gitconfig` / `~/.config/git/config` and stops with exit 128 on
+/// every command. Point git's global config at nothing instead of opening the
+/// file to the sandbox (it can hold tokens in URL rewrites), and pass the
+/// user's identity through the environment so commits still work.
+#[cfg(target_os = "linux")]
+fn git_env_for_sandbox(cmd: &mut std::process::Command) {
+    use std::sync::OnceLock;
+    if env::var_os("GIT_CONFIG_GLOBAL").is_none() {
+        cmd.env("GIT_CONFIG_GLOBAL", "/dev/null");
+    }
+    static IDENTITY: OnceLock<(Option<String>, Option<String>)> = OnceLock::new();
+    let (name, email) = IDENTITY.get_or_init(|| {
+        (
+            global_git_value("user.name"),
+            global_git_value("user.email"),
+        )
+    });
+    for (keys, value) in [
+        (["GIT_AUTHOR_NAME", "GIT_COMMITTER_NAME"], name),
+        (["GIT_AUTHOR_EMAIL", "GIT_COMMITTER_EMAIL"], email),
+    ] {
+        if let Some(value) = value {
+            for key in keys {
+                if env::var_os(key).is_none() {
+                    cmd.env(key, value);
+                }
+            }
+        }
+    }
+}
+
+/// `git config --global <key>` read once, outside the sandbox.
+#[cfg(target_os = "linux")]
+fn global_git_value(key: &str) -> Option<String> {
+    let out = std::process::Command::new("git")
+        .args(["config", "--global", "--get", key])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    let value = String::from_utf8(out.stdout).ok()?.trim().to_string();
+    (out.status.success() && !value.is_empty()).then_some(value)
 }
 
 /// Plugin that mounts [`SandboxPolicy`] into the kernel [`keel_kernel::Context`].
@@ -625,6 +672,43 @@ mod tests {
             let _ = t.join();
         }
         assert!(finished.is_ok(), "a sandboxed spawn hung after fork");
+    }
+
+    /// git must work inside the sandbox even when the user has a global git
+    /// config in a home folder the sandbox can't read.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn git_works_in_the_sandbox_with_an_unreadable_global_config() {
+        let Some(home) = env::var_os("HOME").map(PathBuf::from) else {
+            return;
+        };
+        let id = std::process::id();
+        // Outside the workspace and outside /tmp, so Landlock denies reading it.
+        let fake_home = home.join(format!(".keel-gitcfg-home-{id}"));
+        let ws = std::env::temp_dir().join(format!("keel-gitsb-ws-{id}"));
+        std::fs::create_dir_all(&fake_home).unwrap();
+        std::fs::write(fake_home.join(".gitconfig"), "[user]\n\tname = T\n").unwrap();
+        std::fs::create_dir_all(&ws).unwrap();
+        let init = std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&ws)
+            .status();
+        if !init.is_ok_and(|s| s.success()) {
+            return; // no git on this machine
+        }
+        let policy = SandboxPolicy::new(ws.clone(), true);
+        let mut cmd = policy
+            .build_shell_command("git status --short", &ws)
+            .unwrap();
+        cmd.env("HOME", &fake_home);
+        let out = cmd.output().unwrap();
+        let _ = std::fs::remove_dir_all(&fake_home);
+        let _ = std::fs::remove_dir_all(&ws);
+        assert!(
+            out.status.success(),
+            "git failed in the sandbox: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
     }
 
     #[test]
