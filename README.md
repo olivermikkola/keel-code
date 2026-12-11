@@ -121,6 +121,7 @@ crates/keel-kernel   plugin kernel (Context, Plugin, Scope, effects)
 crates/keel-agent    agent loop, tools, Landlock sandbox, OpenAI/DeepSeek provider
 crates/keel-cli      `keel` binary, `keel tui` cockpit, `keel bench` suite
 docs/REFERENCES.md   what we study and borrow, with licenses
+docs/HARNESS-RND.md  where the time goes on a local model: measurements and experiments
 ```
 
 ### Resuming a conversation
