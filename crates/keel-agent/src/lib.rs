@@ -167,6 +167,11 @@ pub trait Tool: Send + Sync {
     fn spec(&self) -> ToolSpec;
     /// Whether this call changes state outside the session (needs approval).
     fn mutating(&self) -> bool;
+    /// Whether this particular call must be approved. Defaults to
+    /// [`Tool::mutating`]; `shell` lets provably read-only commands through.
+    fn needs_approval(&self, _args: &Value) -> bool {
+        self.mutating()
+    }
     fn run(&self, args: &Value) -> Result<String>;
 }
 
@@ -746,6 +751,9 @@ impl Agent<'_> {
             }
             fn mutating(&self) -> bool {
                 self.0.mutating()
+            }
+            fn needs_approval(&self, args: &Value) -> bool {
+                self.0.needs_approval(args)
             }
             fn run(&self, args: &Value) -> Result<String> {
                 self.0.run(args)
@@ -1425,14 +1433,8 @@ impl Agent<'_> {
             }
         }
         // A shell command that can only read (grep, sed -n, git log, ...) needs
-        // no approval; everything else still asks.
-        let mutating = tool.mutating()
-            && !(call.name == "shell"
-                && call
-                    .args
-                    .get("command")
-                    .and_then(Value::as_str)
-                    .is_some_and(tools::is_read_only_shell));
+        // no approval; everything else still asks. The tool decides.
+        let mutating = tool.needs_approval(&call.args);
         match self.approver.decide(call, mutating) {
             Decision::Deny(why) => {
                 self.ctx.emit(&ToolDenied(call.clone()));
