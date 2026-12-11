@@ -556,6 +556,11 @@ impl OpenAiCompat {
         tools: &[ToolSpec],
         stream: bool,
     ) -> Result<ureq::http::Response<ureq::Body>> {
+        let body = self.request_body(messages, tools, stream);
+        Self::send(&self.base_url, self.api_key.as_deref(), body)
+    }
+
+    fn request_body(&self, messages: &[Message], tools: &[ToolSpec], stream: bool) -> Value {
         let mut body =
             json!({"model": self.model, "messages": messages_to_wire(messages), "stream": stream});
         if let Some(t) = self.enable_thinking {
@@ -567,6 +572,16 @@ impl OpenAiCompat {
                 .map(|t| json!({"type":"function","function":{"name":t.name,"description":t.description,"parameters":t.parameters}}))
                 .collect();
         }
+        body
+    }
+
+    /// Posts `body` to `{base_url}/chat/completions`. No `self`, so it can run
+    /// on a worker thread while the caller keeps watching the cancel token.
+    fn send(
+        base_url: &str,
+        api_key: Option<&str>,
+        body: Value,
+    ) -> Result<ureq::http::Response<ureq::Body>> {
         // Generous read timeout: local 27B models generate at ~5 tok/s, but a dead server must still fail.
         // `http_status_as_error(false)` keeps a 4xx/5xx body readable so we can surface the
         // server's own explanation below; ureq 3's `Error::StatusCode` carries only the code.
@@ -578,9 +593,9 @@ impl OpenAiCompat {
             .into();
         let mut req = agent.post(format!(
             "{}/chat/completions",
-            self.base_url.trim_end_matches('/')
+            base_url.trim_end_matches('/')
         ));
-        if let Some(k) = &self.api_key {
+        if let Some(k) = api_key {
             req = req.header("Authorization", format!("Bearer {k}"));
         }
         let mut resp = req.send_json(body).context("provider request failed")?;
@@ -607,6 +622,52 @@ impl OpenAiCompat {
     }
 }
 
+impl OpenAiCompat {
+    /// Sends the request and reads SSE lines on a worker thread, handing each
+    /// line over a channel. When the caller stops listening (cancel, veto),
+    /// the worker's next send fails and it drops the connection, which tells
+    /// the server to stop the request.
+    fn spawn_stream_reader(
+        base_url: String,
+        api_key: Option<String>,
+        body: Value,
+    ) -> std::sync::mpsc::Receiver<Result<String>> {
+        const MAX_SSE_LINE_BYTES: usize = 16 * 1024 * 1024; // 16MB maximum SSE line
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Result<String>>(64);
+        std::thread::spawn(move || {
+            let resp = match Self::send(&base_url, api_key.as_deref(), body) {
+                Ok(resp) => resp,
+                Err(error) => {
+                    let _ = tx.send(Err(error));
+                    return;
+                }
+            };
+            let mut reader = BufReader::new(resp.into_body().into_reader());
+            loop {
+                use std::io::Read;
+                let mut line = String::new();
+                let read = reader
+                    .by_ref()
+                    .take((MAX_SSE_LINE_BYTES + 1) as u64)
+                    .read_line(&mut line);
+                let item = match read {
+                    Ok(0) => return,
+                    Ok(_) if line.len() > MAX_SSE_LINE_BYTES => Err(anyhow::anyhow!(
+                        "SSE stream line exceeds maximum allowable size (16MB)"
+                    )),
+                    Ok(_) => Ok(line),
+                    Err(error) => Err(error.into()),
+                };
+                let stop = item.is_err();
+                if tx.send(item).is_err() || stop {
+                    return;
+                }
+            }
+        });
+        rx
+    }
+}
+
 impl Llm for OpenAiCompat {
     fn complete(&self, messages: &[Message], tools: &[ToolSpec]) -> Result<Message> {
         let mut resp = self.request(messages, tools, false)?;
@@ -620,7 +681,11 @@ impl Llm for OpenAiCompat {
         tools: &[ToolSpec],
         sink: &mut dyn FnMut(Chunk),
     ) -> Result<Message> {
-        let resp = self.request(messages, tools, true)?;
+        let lines = Self::spawn_stream_reader(
+            self.base_url.clone(),
+            self.api_key.clone(),
+            self.request_body(messages, tools, true),
+        );
         let mut acc = StreamAcc::default();
         if let Some(ref s) = self.sentinel {
             acc = acc.with_sentinel(s.clone());
@@ -628,28 +693,28 @@ impl Llm for OpenAiCompat {
         if let Some(ref p) = self.prewarm {
             acc = acc.with_prewarm(p.clone());
         }
-        const MAX_SSE_LINE_BYTES: usize = 16 * 1024 * 1024; // 16MB maximum SSE line
         let mut early_abort: Option<StreamingSentinelVetoError> = None;
-        let mut reader = BufReader::new(resp.into_body().into_reader());
-        loop {
-            let mut line = String::new();
-            use std::io::Read;
-            let n = reader
-                .by_ref()
-                .take((MAX_SSE_LINE_BYTES + 1) as u64)
-                .read_line(&mut line)?;
-            if n == 0 {
-                break;
-            }
-            if line.len() > MAX_SSE_LINE_BYTES {
-                anyhow::bail!("SSE stream line exceeds maximum allowable size (16MB)");
-            }
-            let trimmed = line.trim_end_matches(['\r', '\n']);
-            if self
-                .cancel
+        let cancelled = || {
+            self.cancel
                 .as_ref()
                 .is_some_and(crate::CancelToken::is_cancelled)
-            {
+        };
+        loop {
+            // Wait in short slices: while the server is still reading the
+            // prompt nothing arrives, and Stop must not wait for the first token.
+            let line = match lines.recv_timeout(std::time::Duration::from_millis(100)) {
+                Ok(Ok(line)) => line,
+                Ok(Err(error)) => return Err(error),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    if cancelled() {
+                        anyhow::bail!("turn cancelled by client");
+                    }
+                    continue;
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            };
+            let trimmed = line.trim_end_matches(['\r', '\n']);
+            if cancelled() {
                 anyhow::bail!("turn cancelled by client");
             }
             for c in acc.feed(trimmed)? {
@@ -763,6 +828,71 @@ mod tests {
         assert!(error.contains("cancelled"), "{error}");
         assert!(seen <= 6, "kept streaming after cancel: {seen} chunks");
         assert!(started.elapsed() < std::time::Duration::from_secs(2));
+        server.join().unwrap();
+    }
+
+    /// Stop while the server is still reading the prompt (no bytes yet) must
+    /// return at once, not after the first token.
+    #[test]
+    fn cancel_while_the_server_reads_the_prompt_returns_at_once() {
+        use std::io::{Read as _, Write as _};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let (hung_up_tx, hung_up_rx) = std::sync::mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0u8; 8192];
+            let _ = stream.read(&mut request);
+            // "Prompt processing": 3 s of silence before the first byte.
+            std::thread::sleep(std::time::Duration::from_secs(3));
+            let _ = stream.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+            );
+            for _ in 0..100 {
+                let line = format!(
+                    "data: {}\n\n",
+                    json!({"choices":[{"delta":{"content":"word "}}]})
+                );
+                if stream.write_all(line.as_bytes()).is_err() {
+                    let _ = hung_up_tx.send(true);
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            let _ = hung_up_tx.send(false);
+        });
+        let cancel = crate::CancelToken::new();
+        let llm = OpenAiCompat {
+            base_url: format!("http://{address}/v1"),
+            api_key: None,
+            model: "m".into(),
+            enable_thinking: None,
+            sentinel: None,
+            prewarm: None,
+            cancel: Some(cancel.clone()),
+        };
+        let stopper = {
+            let cancel = cancel.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(300));
+                cancel.cancel();
+            })
+        };
+        let started = std::time::Instant::now();
+        let result =
+            llm.complete_streaming(&[Message::User { text: "hi".into() }], &[], &mut |_| {});
+        let waited = started.elapsed();
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains("cancelled"), "{error}");
+        assert!(
+            waited < std::time::Duration::from_secs(1),
+            "Stop waited {waited:?} for the server to start answering"
+        );
+        // Once the server does answer, the abandoned request is hung up on.
+        assert!(hung_up_rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .unwrap());
+        stopper.join().unwrap();
         server.join().unwrap();
     }
 
