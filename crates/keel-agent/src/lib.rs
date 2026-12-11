@@ -398,6 +398,21 @@ impl Approver for InteractiveApprover {
     }
 }
 
+/// Held while a turn writes to a session journal; see [`SessionLog::lock_turn`].
+pub struct TurnLock {
+    path: PathBuf,
+    _file: std::fs::File,
+}
+
+impl Drop for TurnLock {
+    fn drop(&mut self) {
+        // Remove the file while still holding the lock, so nothing can lock a
+        // file that is about to disappear. (On Windows this may fail while
+        // open; the leftover empty file is harmless.)
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
 /// Append-only JSONL log; the source of truth for a session.
 pub const MAX_LOG_FILE_BYTES: u64 = 64 * 1024 * 1024; // 64MB max log file
 pub const MAX_LOG_LINE_BYTES: usize = 16 * 1024 * 1024; // 16MB max log line
@@ -435,6 +450,37 @@ impl SessionLog {
             serde_json::json!({"ts": ts, "kind": kind, "data": data})
         )?;
         Ok(())
+    }
+
+    /// Claim this session for one turn. Keel Desktop and a terminal can open
+    /// the same journal; two turns at once would interleave their entries.
+    /// A second claimant gets a plain error instead of corrupting the log.
+    /// `None` when there is no journal or the filesystem can't lock.
+    pub fn lock_turn(&self) -> Result<Option<TurnLock>> {
+        let Some(p) = &self.path else { return Ok(None) };
+        if let Some(dir) = p.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let lock_path = PathBuf::from(format!("{}.lock", p.display()));
+        let Ok(file) = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&lock_path)
+        else {
+            return Ok(None);
+        };
+        match file.try_lock() {
+            Ok(()) => Ok(Some(TurnLock {
+                path: lock_path,
+                _file: file,
+            })),
+            Err(std::fs::TryLockError::WouldBlock) => anyhow::bail!(
+                "This session is already running a turn in another Keel window (Keel Desktop or a terminal). \
+                 Wait for it to finish, then try again."
+            ),
+            Err(std::fs::TryLockError::Error(_)) => Ok(None),
+        }
     }
 
     /// Read an existing JSONL session log file and reconstruct previous conversation messages.
@@ -881,6 +927,9 @@ impl Agent<'_> {
 
     /// Run one turn against `history` (mutated in place). Returns the final assistant text.
     pub fn run_turn(&self, history: &mut Vec<Message>, user: &str) -> Result<String> {
+        // Before anything else (checkpoints included): a turn that can't own
+        // the journal must leave no trace.
+        let _turn_lock = self.log.lock_turn()?;
         let policy = self
             .ctx
             .service::<checkpoint::CheckpointPolicy>()
@@ -1675,6 +1724,45 @@ mod tests {
         assert!(
             matches!(h.last(), Some(Message::Assistant { text, .. }) if text.starts_with("done"))
         );
+    }
+
+    #[test]
+    fn a_second_turn_on_the_same_journal_is_refused_and_leaves_no_trace() {
+        let dir = std::env::temp_dir().join(format!("keel_turnlock_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let journal = dir.join("session.jsonl");
+        let log = SessionLog::file(&journal);
+        let lock_file = dir.join("session.jsonl.lock");
+
+        // Another Keel (Desktop, or a second terminal) is mid-turn on this journal.
+        let other = SessionLog::file(&journal).lock_turn().unwrap();
+        assert!(other.is_some() && lock_file.exists());
+
+        let ctx = Context::new();
+        let llm = Script(Mutex::new(vec![asst("done", vec![])]));
+        let agent = Agent {
+            ctx: &ctx,
+            llm: &llm,
+            tools: vec![],
+            approver: &AllowAll,
+            log: &log,
+            max_steps: 2,
+        };
+        let mut h = vec![];
+        let err = agent.run_turn(&mut h, "go").unwrap_err().to_string();
+        assert!(err.contains("another Keel window"), "{err}");
+        assert!(h.is_empty(), "history changed by a refused turn");
+        assert!(!journal.exists(), "refused turn wrote to the journal");
+
+        // Once the other turn ends, this one runs and the lock file is gone.
+        drop(other);
+        assert!(!lock_file.exists());
+        assert_eq!(agent.run_turn(&mut h, "go").unwrap(), "done");
+        assert!(!lock_file.exists(), "lock file left behind after the turn");
+        assert!(std::fs::read_to_string(&journal)
+            .unwrap()
+            .contains("\"go\""));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
