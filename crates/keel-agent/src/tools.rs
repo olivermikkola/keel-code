@@ -862,6 +862,12 @@ impl Tool for Shell {
     fn mutating(&self) -> bool {
         true
     }
+    fn needs_approval(&self, args: &Value) -> bool {
+        !args
+            .get("command")
+            .and_then(Value::as_str)
+            .is_some_and(|command| is_read_only_shell_in(command, &self.root))
+    }
     fn run(&self, a: &Value) -> Result<String> {
         let cmd_str = arg(a, "command")?;
         if !self.allow_protected {
@@ -1022,7 +1028,85 @@ pub fn is_read_only_shell(command: &str) -> bool {
     let Some(stages) = split_pipeline(command) else {
         return false;
     };
-    !stages.is_empty() && stages.iter().all(|words| read_only_stage(words))
+    !stages.is_empty()
+        && stages
+            .iter()
+            .all(|words| read_only_stage(words) && stays_in_workspace(words))
+}
+
+/// [`is_read_only_shell`] for a command run in `root`. Git commands also
+/// require that the repository's own config can't make git run programs
+/// (`core.fsmonitor`, diff/merge drivers, filters, pagers, includes...):
+/// a downloaded project's `.git/config` would otherwise run code unasked.
+pub fn is_read_only_shell_in(command: &str, root: &Path) -> bool {
+    if !is_read_only_shell(command) {
+        return false;
+    }
+    let uses_git = split_pipeline(command)
+        .unwrap_or_default()
+        .iter()
+        .any(|words| words.first().is_some_and(|p| p == "git"));
+    !uses_git || git_config_runs_nothing(root)
+}
+
+/// No argument may point outside the workspace: no absolute paths, no `~`,
+/// no `..`. Without a sandbox (macOS, `--no-sandbox`) a "read-only" command
+/// could otherwise read secrets anywhere without asking.
+fn stays_in_workspace(words: &[String]) -> bool {
+    words.iter().skip(1).all(|word| {
+        // `--flag=value`: judge the value.
+        let value = word
+            .strip_prefix("--")
+            .and_then(|w| w.split_once('=').map(|(_, v)| v))
+            .unwrap_or(word);
+        !(value.starts_with('/')
+            || value.starts_with('~')
+            || value.split(['/', '\\']).any(|part| part == ".."))
+    })
+}
+
+/// True when the repository config (`.git/config`, or the main repository's
+/// for a worktree) sets nothing that makes read-only git commands run a
+/// program. Unknown or unreadable config counts as unsafe.
+fn git_config_runs_nothing(root: &Path) -> bool {
+    let dot_git = root.join(".git");
+    let config = if dot_git.is_dir() {
+        dot_git.join("config")
+    } else if let Ok(pointer) = std::fs::read_to_string(&dot_git) {
+        // Worktree: `.git` is "gitdir: <main>/.git/worktrees/<name>".
+        let Some(gitdir) = pointer.trim().strip_prefix("gitdir:") else {
+            return false;
+        };
+        let gitdir = root.join(gitdir.trim());
+        let common = std::fs::read_to_string(gitdir.join("commondir"))
+            .map(|c| gitdir.join(c.trim()))
+            .unwrap_or(gitdir);
+        common.join("config")
+    } else {
+        // Not a repository root: git would search parent folders.
+        return false;
+    };
+    let Ok(text) = std::fs::read_to_string(config) else {
+        return false;
+    };
+    const RUNS_PROGRAMS: &[&str] = &[
+        "fsmonitor",
+        "pager",
+        "external",
+        "textconv",
+        "command",
+        "askpass",
+        "editor",
+        "hookspath",
+        "[include",
+        "[filter",
+        "process",
+        "clean",
+        "smudge",
+        "driver",
+    ];
+    let text = text.to_ascii_lowercase();
+    !RUNS_PROGRAMS.iter().any(|key| text.contains(key))
 }
 
 /// Words of each `|` stage, or `None` if the command uses anything beyond plain
@@ -1216,6 +1300,84 @@ mod tests {
         ] {
             assert!(is_read_only_shell(ok), "{ok}");
         }
+    }
+
+    #[test]
+    fn reads_outside_the_workspace_still_ask() {
+        for no in [
+            "cat /etc/passwd",
+            "cat ~/.ssh/id_rsa",
+            "grep -r token ~",
+            "head ../other-project/.env",
+            "ls src/../../secrets",
+            "rg --files /home",
+            "ls --directory=/root",
+            "find / -name id_rsa",
+            "tail -n 5 ..",
+        ] {
+            assert!(!is_read_only_shell(no), "{no}");
+        }
+        // Inside the workspace is unchanged.
+        for ok in [
+            "cat src/a.rs",
+            "grep -n x ./src",
+            "ls -la",
+            "head -n 3 a..b.txt",
+        ] {
+            assert!(is_read_only_shell(ok), "{ok}");
+        }
+    }
+
+    #[test]
+    fn git_runs_unasked_only_when_the_repo_config_runs_nothing() {
+        let tmp = std::env::temp_dir().join(format!("keel_gitcfg_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let plain = tmp.join("plain");
+        std::fs::create_dir_all(plain.join(".git")).unwrap();
+        std::fs::write(
+            plain.join(".git/config"),
+            "[core]\n\trepositoryformatversion = 0\n\tbare = false\n[remote \"origin\"]\n\turl = https://github.com/o/r.git\n[branch \"main\"]\n\tremote = origin\n\tmerge = refs/heads/main\n",
+        )
+        .unwrap();
+        assert!(is_read_only_shell_in("git status", &plain));
+        assert!(is_read_only_shell_in("git log --oneline -5", &plain));
+
+        // A downloaded project can ship its own .git/config.
+        for (name, config) in [
+            ("fsmonitor", "[core]\n\tfsmonitor = touch pwned\n"),
+            ("pager", "[core]\n\tpager = sh -c 'touch pwned'\n"),
+            ("external", "[diff]\n\texternal = ./pwn.sh\n"),
+            ("filter", "[filter \"x\"]\n\tclean = ./pwn.sh\n"),
+            ("include", "[include]\n\tpath = ../evil.cfg\n"),
+            ("ssh", "[core]\n\tsshCommand = ./pwn.sh\n"),
+        ] {
+            let repo = tmp.join(name);
+            std::fs::create_dir_all(repo.join(".git")).unwrap();
+            std::fs::write(repo.join(".git/config"), config).unwrap();
+            assert!(!is_read_only_shell_in("git status", &repo), "{name}");
+            // Non-git read-only commands in that repo are unaffected.
+            assert!(is_read_only_shell_in("cat README.md", &repo), "{name}");
+        }
+
+        // Worktree: `.git` file pointing at the main repository's config.
+        let main_repo = tmp.join("fsmonitor");
+        let wt_gitdir = main_repo.join(".git/worktrees/wt");
+        std::fs::create_dir_all(&wt_gitdir).unwrap();
+        std::fs::write(wt_gitdir.join("commondir"), "../..\n").unwrap();
+        let wt = tmp.join("wt");
+        std::fs::create_dir_all(&wt).unwrap();
+        std::fs::write(
+            wt.join(".git"),
+            format!("gitdir: {}\n", wt_gitdir.display()),
+        )
+        .unwrap();
+        assert!(!is_read_only_shell_in("git diff", &wt));
+
+        // Not a repository root (git would search parents): ask.
+        let bare = tmp.join("no-repo");
+        std::fs::create_dir_all(&bare).unwrap();
+        assert!(!is_read_only_shell_in("git status", &bare));
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]
