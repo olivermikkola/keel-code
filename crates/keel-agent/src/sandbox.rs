@@ -252,14 +252,32 @@ impl SandboxPolicy {
         #[cfg(target_os = "linux")]
         {
             use std::os::unix::process::CommandExt;
-            let policy = self.clone();
+            // Build the whole ruleset here, in the parent. `pre_exec` runs in
+            // the forked child of a multi-threaded process, where allocating
+            // or taking any lock can deadlock forever (another thread may have
+            // held the allocator lock at fork time). The child only makes the
+            // two system calls inside `restrict_self`.
+            let enabled = self.enabled;
+            let mut prepared = self.prepared_ruleset()?;
             let mut cmd = std::process::Command::new("sh");
             cmd.arg("-c").arg(cmd_str).current_dir(root);
             unsafe {
                 cmd.pre_exec(move || {
-                    policy
-                        .restrict_current_thread()
-                        .map_err(|e| std::io::Error::new(std::io::ErrorKind::PermissionDenied, e))
+                    let Some(ruleset) = prepared.take() else {
+                        // Fail closed: enabled but nothing to apply (e.g. a second spawn).
+                        return if enabled {
+                            Err(std::io::ErrorKind::PermissionDenied.into())
+                        } else {
+                            Ok(())
+                        };
+                    };
+                    match ruleset.restrict_self() {
+                        Ok(status) if !matches!(status.ruleset, RulesetStatus::NotEnforced) => {
+                            Ok(())
+                        }
+                        // No allocation here: `From<ErrorKind>` builds the error in place.
+                        _ => Err(std::io::ErrorKind::PermissionDenied.into()),
+                    }
                 });
             }
             Ok(cmd)
@@ -307,8 +325,22 @@ impl SandboxPolicy {
     /// Read+Write is restricted strictly to `self.workspace`, `/tmp`, and configured extra write paths.
     #[cfg(target_os = "linux")]
     pub fn restrict_current_thread(&self) -> Result<()> {
-        if !self.enabled {
+        let Some(ruleset) = self.prepared_ruleset()? else {
             return Ok(());
+        };
+        let status = ruleset.restrict_self()?;
+        if matches!(status.ruleset, RulesetStatus::NotEnforced) {
+            anyhow::bail!("Landlock is not supported by the running kernel");
+        }
+        Ok(())
+    }
+
+    /// The complete Landlock ruleset for this policy, ready to apply (`None`
+    /// when disabled). Allocates and opens files, so call it before `fork`.
+    #[cfg(target_os = "linux")]
+    fn prepared_ruleset(&self) -> Result<Option<landlock::RulesetCreated>> {
+        if !self.enabled {
+            return Ok(None);
         }
         let abi = ABI::V3;
         let read_only = AccessFs::Execute | AccessFs::ReadFile | AccessFs::ReadDir;
@@ -351,11 +383,7 @@ impl SandboxPolicy {
             }
         }
 
-        let status = ruleset.restrict_self()?;
-        if matches!(status.ruleset, RulesetStatus::NotEnforced) {
-            anyhow::bail!("Landlock is not supported by the running kernel");
-        }
-        Ok(())
+        Ok(Some(ruleset))
     }
 
     /// Non-Linux platforms must enforce confinement through `build_shell_command`.
@@ -549,6 +577,54 @@ mod tests {
         assert!(paths.contains(&PathBuf::from("/tmp/my_workspace")));
         assert!(paths.contains(&PathBuf::from("/tmp")));
         assert!(paths.contains(&PathBuf::from("/tmp/extra_w")));
+    }
+
+    /// Sandboxed shells spawned while other threads work (as in a busy Keel:
+    /// ACP, streaming, prewarm, env changes) must never hang. Before the
+    /// ruleset was built in the parent, the forked child read the environment
+    /// (toolchain discovery) and could block forever on std's env lock that
+    /// another thread held at fork time.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn sandboxed_spawns_do_not_hang_while_other_threads_work() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+        let ws = std::env::temp_dir().join(format!("keel-forksafe-{}", std::process::id()));
+        std::fs::create_dir_all(&ws).unwrap();
+        let policy = SandboxPolicy::new(ws.clone(), true);
+        let stop = Arc::new(AtomicBool::new(false));
+        let churn: Vec<_> = (0..4)
+            .map(|_| {
+                let stop = stop.clone();
+                std::thread::spawn(move || {
+                    let mut i = 0u64;
+                    while !stop.load(Ordering::Relaxed) {
+                        // Environment writes take std's env lock; a child forked
+                        // while it is held must not try to read the environment.
+                        unsafe { std::env::set_var("KEEL_FORKSAFE_CHURN", i.to_string()) };
+                        let v: Vec<String> = (0..64).map(|i| format!("{i:08}")).collect();
+                        std::hint::black_box(v);
+                        i += 1;
+                    }
+                })
+            })
+            .collect();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for _ in 0..60 {
+                let mut cmd = policy.build_shell_command("true", &ws).unwrap();
+                let status = cmd.status().unwrap();
+                assert!(status.success());
+            }
+            let _ = std::fs::remove_dir_all(&ws);
+            let _ = done_tx.send(());
+        });
+        let finished = done_rx.recv_timeout(std::time::Duration::from_secs(60));
+        stop.store(true, Ordering::Relaxed);
+        for t in churn {
+            let _ = t.join();
+        }
+        assert!(finished.is_ok(), "a sandboxed spawn hung after fork");
     }
 
     #[test]
