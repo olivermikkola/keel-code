@@ -32,6 +32,11 @@ pub struct OpenAiCompat {
     pub model: String,
     /// Qwen-style chat-template switch (`enable_thinking`). None = server default.
     pub enable_thinking: Option<bool>,
+    /// Cap on hidden reasoning tokens per reply (llama.cpp
+    /// `thinking_budget_tokens`). Local models can think for many minutes
+    /// before acting; past the cap the server closes the thought and the
+    /// model answers. `None` = no cap.
+    pub thinking_budget: Option<u32>,
     pub sentinel: Option<std::sync::Arc<crate::interceptor::StreamingSentinel>>,
     pub prewarm: Option<std::sync::Arc<crate::interceptor::PrewarmEngine>>,
     /// The run's cancel token. Checked after every streamed line, so a cancel
@@ -47,6 +52,7 @@ impl OpenAiCompat {
             api_key: Some(api_key),
             model: "deepseek-chat".into(),
             enable_thinking: None,
+            thinking_budget: None,
             sentinel: None,
             prewarm: None,
             cancel: None,
@@ -566,6 +572,15 @@ impl OpenAiCompat {
         if let Some(t) = self.enable_thinking {
             body["chat_template_kwargs"] = json!({ "enable_thinking": t });
         }
+        // llama.cpp's field; cloud OpenAI-compatible APIs may reject unknown fields.
+        if let Some(budget) = self
+            .thinking_budget
+            .filter(|_| is_loopback_url(&self.base_url))
+        {
+            body["thinking_budget_tokens"] = json!(budget);
+            body["reasoning_budget_message"] =
+                json!("\n\nI have thought enough. Now I act on it.\n");
+        }
         if !tools.is_empty() {
             body["tools"] = tools
                 .iter()
@@ -620,6 +635,17 @@ impl OpenAiCompat {
         }
         Ok(resp)
     }
+}
+
+/// True for `http(s)://localhost…`, `127.x`, `[::1]` base URLs.
+fn is_loopback_url(url: &str) -> bool {
+    let rest = url.split_once("://").map_or(url, |(_, r)| r);
+    let host = rest.split(['/', '?']).next().unwrap_or("");
+    let host = host.strip_prefix('[').map_or_else(
+        || host.rsplit_once(':').map_or(host, |(h, _)| h),
+        |h| h.split(']').next().unwrap_or(""),
+    );
+    host == "localhost" || host == "::1" || host.starts_with("127.")
 }
 
 impl OpenAiCompat {
@@ -811,6 +837,7 @@ mod tests {
             api_key: None,
             model: "m".into(),
             enable_thinking: None,
+            thinking_budget: None,
             sentinel: None,
             prewarm: None,
             cancel: Some(cancel.clone()),
@@ -867,6 +894,7 @@ mod tests {
             api_key: None,
             model: "m".into(),
             enable_thinking: None,
+            thinking_budget: None,
             sentinel: None,
             prewarm: None,
             cancel: Some(cancel.clone()),
@@ -894,6 +922,45 @@ mod tests {
             .unwrap());
         stopper.join().unwrap();
         server.join().unwrap();
+    }
+
+    #[test]
+    fn thinking_budget_goes_only_to_local_servers() {
+        let llm = |url: &str| OpenAiCompat {
+            base_url: url.into(),
+            api_key: None,
+            model: "m".into(),
+            enable_thinking: None,
+            thinking_budget: Some(1024),
+            sentinel: None,
+            prewarm: None,
+            cancel: None,
+        };
+        let msgs = [Message::User { text: "hi".into() }];
+        for local in [
+            "http://127.0.0.1:8080/v1",
+            "http://localhost:18180/v1",
+            "http://[::1]:9/v1",
+        ] {
+            assert_eq!(
+                llm(local).request_body(&msgs, &[], true)["thinking_budget_tokens"],
+                1024,
+                "{local}"
+            );
+        }
+        for remote in [
+            "https://api.deepseek.com",
+            "http://192.168.1.5:8080/v1",
+            "https://localhost.evil.com/v1",
+        ] {
+            assert!(
+                llm(remote)
+                    .request_body(&msgs, &[], true)
+                    .get("thinking_budget_tokens")
+                    .is_none(),
+                "{remote}"
+            );
+        }
     }
 
     #[test]
