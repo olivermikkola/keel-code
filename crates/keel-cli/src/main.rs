@@ -3267,7 +3267,14 @@ fn probe_local_server(explicit_addr: Option<&str>) -> Option<(String, String)> {
     if let Some(addr) = explicit_addr {
         return probe_openai_models(addr).map(|model| (model, format!("http://{addr}/v1")));
     }
-    for addr in ["127.0.0.1:8080", "127.0.0.1:8085", "127.0.0.1:11434"] {
+    // 18180 is Keel Desktop's own model runner: with Desktop open, reuse its
+    // already-loaded (and prompt-cached) model instead of loading a second copy.
+    for addr in [
+        "127.0.0.1:8080",
+        "127.0.0.1:8085",
+        "127.0.0.1:18180",
+        "127.0.0.1:11434",
+    ] {
         if let Some(model) = probe_openai_models(addr) {
             return Some((model, format!("http://{addr}/v1")));
         }
