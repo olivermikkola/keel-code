@@ -280,6 +280,35 @@ impl TransactionalVfs {
         Ok(())
     }
 
+    /// What a tool that reads the disk must be told while edits only wait in memory:
+    /// `shell`, `test_run`, `grep` and `list_dir` see the files without them, so a
+    /// test can pass or fail on old code. `None` when disk and overlay agree.
+    pub fn stale_disk_note(&self, tool_name: &str) -> Option<String> {
+        if self.mode != VfsMode::ShadowMemory
+            || !matches!(tool_name, "shell" | "test_run" | "grep" | "list_dir")
+        {
+            return None;
+        }
+        let guard = self.journal.lock().ok()?;
+        // Compare with the disk as it is now: a file approved in the app is
+        // already written, and needs no warning.
+        let waiting: Vec<&str> = guard
+            .entries
+            .iter()
+            .filter(|(rel, entry)| {
+                std::fs::read_to_string(self.root.join(rel)).ok() != entry.staged_content
+            })
+            .map(|(rel, _)| rel.as_str())
+            .collect();
+        if waiting.is_empty() {
+            return None;
+        }
+        Some(format!(
+            "note: this ran WITHOUT your waiting edits to: {}. They are not on disk yet, so this result shows the old files. Call vfs_commit, then run it again, before you say whether the edits work.",
+            waiting.join(", ")
+        ))
+    }
+
     /// Execute `read_file`, `write_file`, `edit_file`, or `patch_file` purely in `ShadowMemory` overlay.
     pub fn execute_shadow_tool(&self, tool_name: &str, args: &Value) -> Option<Result<String>> {
         if self.mode != VfsMode::ShadowMemory {

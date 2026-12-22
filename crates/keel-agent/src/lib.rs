@@ -1506,6 +1506,10 @@ impl Agent<'_> {
                         }
                     }
                 }
+                if let Some(note) = vfs_svc.and_then(|v| v.stale_disk_note(&call.name)) {
+                    out.push_str("\n\n");
+                    out.push_str(&note);
+                }
                 self.ctx.emit(&ToolResult(call.id.clone(), out.clone()));
                 out
             }
@@ -2258,6 +2262,72 @@ mod tests {
             "expected post-edit diagnostics in tool result, got: {tool_msg}"
         );
 
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn shell_in_shadow_mode_names_the_edits_it_did_not_see() {
+        let tmp = std::env::temp_dir().join(format!("keel-stale-note-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::fs::write(tmp.join("value.txt"), "old\n").unwrap();
+        let ctx = Context::new();
+        let _p_tools = ctx.mount(&tools::BuiltinToolsPlugin {
+            root: tmp.clone(),
+            landlock_enabled: false,
+            allow_protected: false,
+        });
+        let _p_vfs = ctx.mount(&vfs::VfsPlugin {
+            root: tmp.clone(),
+            mode: vfs::VfsMode::ShadowMemory,
+            persist: false,
+        });
+        let call = |id: &str, name: &str, args| {
+            let (id, name) = (id.into(), name.into());
+            asst("", vec![ToolCall { id, name, args }])
+        };
+        let cat = serde_json::json!({"command": "cat value.txt"});
+        let llm = Script(Mutex::new(vec![
+            call("before", "shell", cat.clone()),
+            call(
+                "w",
+                "write_file",
+                serde_json::json!({"path": "value.txt", "content": "new\n"}),
+            ),
+            call("waiting", "shell", cat.clone()),
+            call("commit", "vfs_commit", serde_json::json!({})),
+            call("after", "shell", cat),
+            asst("Done", vec![]),
+        ]));
+        let _p_llm = ctx.mount(&LlmPlugin(Arc::new(llm)));
+        let _p_app = ctx.mount(&ApproverPlugin(Arc::new(AllowAll)));
+        let _p_log = ctx.mount(&SessionLogPlugin(SessionLog::none()));
+        let results: Arc<Mutex<std::collections::HashMap<String, String>>> = Arc::default();
+        struct Collect(Arc<Mutex<std::collections::HashMap<String, String>>>);
+        impl Plugin for Collect {
+            fn name(&self) -> &str {
+                "collect-results"
+            }
+            fn apply(&self, s: &mut Scope) {
+                let sink = self.0.clone();
+                s.on::<ToolResult, _>(move |e| {
+                    sink.lock().unwrap().insert(e.0.clone(), e.1.clone());
+                });
+            }
+        }
+        let _p_collect = ctx.mount(&Collect(results.clone()));
+        Agent::run_from_context(&ctx, &mut vec![], "go", 9).unwrap();
+        let out = results.lock().unwrap().clone();
+        assert!(!out["before"].contains("note:"), "{}", out["before"]);
+        assert!(out["waiting"].starts_with("exit: 0"), "{}", out["waiting"]);
+        assert!(out["waiting"].contains("old\n"), "{}", out["waiting"]);
+        assert!(
+            out["waiting"].contains("WITHOUT your waiting edits to: value.txt."),
+            "{}",
+            out["waiting"]
+        );
+        assert!(out["after"].contains("new\n"), "{}", out["after"]);
+        assert!(!out["after"].contains("note:"), "{}", out["after"]);
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
