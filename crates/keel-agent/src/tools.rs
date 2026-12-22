@@ -282,7 +282,7 @@ fn truncate(mut s: String) -> String {
 
 // Shell diagnostics often end with the useful failure summary. File reads
 // retain their existing prefix-only behavior; shell output keeps both ends.
-fn truncate_shell(s: String) -> String {
+pub(crate) fn truncate_shell(s: String) -> String {
     if s.len() <= MAX_OUT {
         return s;
     }

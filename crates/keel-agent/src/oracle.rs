@@ -60,6 +60,40 @@ pub struct TestSnapshot {
     pub failures: Vec<TestFailure>,
     pub elapsed_ms: u64,
     pub raw_output: String,
+    /// How the test command ended; `None` when a signal stopped it.
+    #[serde(default)]
+    pub exit_code: Option<i32>,
+}
+
+impl TestSnapshot {
+    /// The counts say nothing failed, but they cannot be trusted: no result was
+    /// read, or the command itself failed (it did not start or did not compile).
+    pub fn counts_unreliable(&self) -> bool {
+        self.failed == 0 && (self.total == 0 || self.exit_code != Some(0))
+    }
+}
+
+/// `1 failed, 5 passed` / `ok. 5 passed; 0 failed`: the number before `word`.
+fn count_before(line: &str, word: &str) -> usize {
+    let words: Vec<&str> = line
+        .split(|c: char| c.is_whitespace() || matches!(c, ';' | ',' | '='))
+        .filter(|w| !w.is_empty())
+        .collect();
+    words
+        .windows(2)
+        .find(|pair| pair[1] == word)
+        .and_then(|pair| pair[0].parse().ok())
+        .unwrap_or(0)
+}
+
+/// Pytest's last line: `===== 1 failed, 5 passed in 0.12s =====`.
+fn is_pytest_summary(line: &str) -> bool {
+    let text = line.trim_matches(['=', ' ']);
+    text.starts_with(|c: char| c.is_ascii_digit())
+        && text.contains(" in ")
+        && [" passed", " failed", " skipped", " error"]
+            .iter()
+            .any(|w| text.contains(w))
 }
 
 /// Delta comparison between baseline test run and post-edit test run.
@@ -162,37 +196,28 @@ pub fn parse_test_output(raw: &str, elapsed_ms: u64) -> TestSnapshot {
     let mut passed = 0;
     let mut failed = 0;
     let mut ignored = 0;
-    let mut total = 0;
 
     let lines: Vec<&str> = raw.lines().collect();
 
-    // 1. Cargo test parsing: check summary line: `test result: FAILED. 45 passed; 3 failed; 0 ignored;`
+    // 1. Summary lines. Cargo prints one per test binary, so they add up.
+    let mut summarized = false;
     for line in &lines {
         let tr = line.trim();
-        if tr.starts_with("test result:") {
-            for part in tr.split(';') {
-                let p = part.trim();
-                if let Some(n) = p
-                    .split_whitespace()
-                    .next()
-                    .and_then(|v| v.parse::<usize>().ok())
-                {
-                    if p.contains("passed") {
-                        passed = n;
-                    } else if p.contains("failed") {
-                        failed = n;
-                    } else if p.contains("ignored") {
-                        ignored = n;
-                    }
-                }
+        if tr.starts_with("test result:") || is_pytest_summary(tr) {
+            if !summarized {
+                (passed, failed, ignored) = (0, 0, 0);
+                summarized = true;
             }
-            total = passed + failed + ignored;
+            passed += count_before(tr, "passed");
+            failed +=
+                count_before(tr, "failed") + count_before(tr, "error") + count_before(tr, "errors");
+            ignored += count_before(tr, "ignored") + count_before(tr, "skipped");
         } else if tr.starts_with("test ") && tr.ends_with(" ... ok") {
-            if total == 0 {
+            if !summarized {
                 passed += 1;
             }
         } else if tr.starts_with("test ") && tr.ends_with(" ... FAILED") {
-            if total == 0 {
+            if !summarized {
                 failed += 1;
             }
             let test_name = tr
@@ -291,18 +316,16 @@ pub fn parse_test_output(raw: &str, elapsed_ms: u64) -> TestSnapshot {
         i += 1;
     }
 
-    if total == 0 {
-        total = passed + failed + ignored;
-    }
-
+    let failed = failures.len().max(failed);
     TestSnapshot {
-        total,
+        total: passed + failed + ignored,
         passed,
-        failed: failures.len().max(failed),
+        failed,
         ignored,
         failures,
         elapsed_ms,
         raw_output: raw.to_string(),
+        exit_code: None,
     }
 }
 
@@ -363,7 +386,7 @@ impl DiagnosticOracle {
     /// Execute the configured test command with an optional test filter.
     pub fn run_tests_filtered(&self, filter: Option<&str>) -> Result<TestSnapshot> {
         let start = Instant::now();
-        let mut cmd_str = self.resolve_test_command();
+        let mut cmd_str = self.resolve_test_command()?;
         if let Some(f) = filter {
             cmd_str.push_str(&quoted_filter(f)?);
         }
@@ -390,7 +413,9 @@ impl DiagnosticOracle {
             raw.push_str(&String::from_utf8_lossy(&out.stderr));
         }
 
-        Ok(parse_test_output(&raw, elapsed_ms))
+        let mut snapshot = parse_test_output(&raw, elapsed_ms);
+        snapshot.exit_code = out.status.code();
+        Ok(snapshot)
     }
 
     /// Run tests and compute regression delta against the recorded baseline.
@@ -400,18 +425,22 @@ impl DiagnosticOracle {
         Ok(RegressionDelta::compute(&baseline, &current))
     }
 
-    fn resolve_test_command(&self) -> String {
+    fn resolve_test_command(&self) -> Result<String> {
         if let Some(ref c) = self.test_command {
-            return c.clone();
+            return Ok(c.clone());
         }
-        if self.root.join("Cargo.toml").exists() {
-            "cargo test -j 2 -- --test-threads=2".to_string()
-        } else if self.root.join("package.json").exists() {
-            "npm test".to_string()
-        } else if self.root.join("pytest.ini").exists() || self.root.join("setup.py").exists() {
-            "pytest -q".to_string()
+        let has = |file: &str| self.root.join(file).exists();
+        if has("Cargo.toml") {
+            Ok("cargo test -j 2 -- --test-threads=2".to_string())
+        } else if has("package.json") {
+            Ok("npm test".to_string())
+        } else if ["pytest.ini", "setup.py", "pyproject.toml", "conftest.py"]
+            .into_iter()
+            .any(has)
+        {
+            Ok("pytest -q".to_string())
         } else {
-            "cargo test -j 2 -- --test-threads=2".to_string()
+            anyhow::bail!("no test setup found in this folder (looked for Cargo.toml, package.json, pytest.ini, setup.py, pyproject.toml, conftest.py). No tests ran. If you know how this project is tested, run that with `shell`.")
         }
     }
 }
@@ -465,14 +494,27 @@ impl Tool for OracleTestTool {
                 let delta = baseline
                     .as_ref()
                     .map(|b| RegressionDelta::compute(b, &snapshot));
-                let mut out = format!(
-                    "Test run completed in {}ms: {} total, {} passed, {} failed, {} ignored.\n",
-                    snapshot.elapsed_ms,
-                    snapshot.total,
-                    snapshot.passed,
-                    snapshot.failed,
-                    snapshot.ignored
-                );
+                // Same first lines as `shell`, so a reader of either can tell
+                // that the command failed.
+                let mut out = format!("exit: {}\nstdout:\n", snapshot.exit_code.unwrap_or(-1));
+                if snapshot.total > 0 {
+                    out.push_str(&format!(
+                        "Test run completed in {}ms: {} total, {} passed, {} failed, {} ignored.\n",
+                        snapshot.elapsed_ms,
+                        snapshot.total,
+                        snapshot.passed,
+                        snapshot.failed,
+                        snapshot.ignored
+                    ));
+                }
+                if snapshot.counts_unreliable() {
+                    out.push_str(if snapshot.exit_code == Some(0) {
+                        "No test results were found in the output:\n"
+                    } else {
+                        "The test command failed, and not because of a failed test. Its output:\n"
+                    });
+                    out.push_str(&crate::tools::truncate_shell(snapshot.raw_output.clone()));
+                }
                 if let Some(d) = delta {
                     if !d.is_clean {
                         out.push_str("\n⚠️ REGRESSION DETECTED against baseline:\n");
@@ -524,7 +566,7 @@ impl Tool for OracleTestTool {
                 }
                 Ok(out)
             }
-            Err(e) => Ok(format!("test execution failed: {e:#}")),
+            Err(e) => Ok(format!("error: test execution failed: {e:#}")),
         }
     }
 }
@@ -620,6 +662,47 @@ test result: FAILED. 1 passed; 1 failed; 1 ignored; 0 measured; 0 filtered out; 
     }
 
     #[test]
+    fn counts_add_up_over_test_binaries_and_read_pytest() {
+        let cargo = "test a ... ok\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured\n\
+                     test b ... ok\ntest c ... ok\ntest result: ok. 2 passed; 0 failed; 1 ignored; 0 measured\n\
+                     test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured\n";
+        let s = parse_test_output(cargo, 1);
+        assert_eq!((s.total, s.passed, s.failed, s.ignored), (4, 3, 0, 1));
+        let pytest = "..F\nFAILED test_a.py::test_x - assert 1 == 2\n===== 1 failed, 2 passed, 3 skipped in 0.12s =====\n";
+        let s = parse_test_output(pytest, 1);
+        assert_eq!((s.total, s.passed, s.failed, s.ignored), (6, 2, 1, 3));
+    }
+
+    #[test]
+    fn a_command_that_ran_no_tests_is_not_a_pass() {
+        let tmp = std::env::temp_dir().join(format!("keel_oracle_honest_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let run = |command: Option<&str>| {
+            let oracle =
+                DiagnosticOracle::new(tmp.clone(), command.map(Into::into), SentinelMode::Warn);
+            OracleTestTool {
+                oracle: Arc::new(oracle),
+            }
+            .run(&json!({}))
+            .unwrap()
+        };
+        let broken = run(Some("echo 'error: could not compile' >&2; exit 101"));
+        assert!(broken.starts_with("exit: 101\nstdout:"), "{broken}");
+        assert!(broken.contains("could not compile"), "{broken}");
+        assert!(!broken.contains("0 failed"), "{broken}");
+        let silent = run(Some("true"));
+        assert!(silent.contains("No test results were found"), "{silent}");
+        let nothing = run(None);
+        assert!(nothing.contains("no test setup found"), "{nothing}");
+        assert!(nothing.starts_with("error:"), "{nothing}");
+        let good = run(Some("echo '2 passed in 0.01s'"));
+        assert!(good.starts_with("exit: 0\n"), "{good}");
+        assert!(good.contains("2 passed, 0 failed"), "{good}");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
     fn regression_delta_quarantines_preexisting_and_detects_new_regression() {
         let baseline = TestSnapshot {
             total: 2,
@@ -633,7 +716,7 @@ test result: FAILED. 1 passed; 1 failed; 1 ignored; 0 measured; 0 filtered out; 
                 snippet: "already broken".into(),
             }],
             elapsed_ms: 100,
-            raw_output: String::new(),
+            ..Default::default()
         };
 
         // Turn introduces a new failure while pre-existing failure persists
@@ -657,7 +740,7 @@ test result: FAILED. 1 passed; 1 failed; 1 ignored; 0 measured; 0 filtered out; 
                 },
             ],
             elapsed_ms: 110,
-            raw_output: String::new(),
+            ..Default::default()
         };
 
         let delta = RegressionDelta::compute(&baseline, &post_edit);
@@ -690,7 +773,7 @@ test result: FAILED. 1 passed; 1 failed; 1 ignored; 0 measured; 0 filtered out; 
                 snippet: "flaky".into(),
             }],
             elapsed_ms: 50,
-            raw_output: String::new(),
+            ..Default::default()
         };
 
         let current = baseline.clone();

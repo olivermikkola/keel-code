@@ -1073,7 +1073,13 @@ fn cli_oracle(mut args: Vec<String>, root_opt: Option<String>) -> anyhow::Result
                     }
                 }
             }
-            if snap.failed > 0 {
+            if snap.counts_unreliable() && !json_mode {
+                println!(
+                    "No reliable result. Output of the test command:\n{}",
+                    snap.raw_output
+                );
+            }
+            if snap.failed > 0 || snap.exit_code != Some(0) {
                 std::process::exit(1);
             }
             Ok(())
@@ -2823,6 +2829,12 @@ fn main() -> anyhow::Result<()> {
                                     "Tests completed in {}ms: {} total, {} passed, {} failed, {} ignored.",
                                     snap.elapsed_ms, snap.total, snap.passed, snap.failed, snap.ignored
                                 );
+                                if snap.counts_unreliable() {
+                                    println!(
+                                        "No reliable result. Output of the test command:\n{}",
+                                        snap.raw_output
+                                    );
+                                }
                                 if let Some(baseline) = oracle.get_baseline() {
                                     let delta = keel_agent::oracle::RegressionDelta::compute(
                                         &baseline, &snap,
