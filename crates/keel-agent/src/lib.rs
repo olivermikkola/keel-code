@@ -210,7 +210,8 @@ impl Approver for ReadOnly {
 pub enum ApprovalPolicy {
     /// Prompt on stdin for all mutating tools.
     Safe,
-    /// Auto-allow low/medium non-shell workspace edits; prompt on stdin for shell or sensitive paths.
+    /// Auto-allow low/medium workspace edits; prompt on stdin for tools that run
+    /// code (`shell`, `test_run`) or sensitive paths.
     Standard,
     /// Allow all tools without prompting.
     Yolo,
@@ -327,6 +328,12 @@ impl InteractiveApprover {
     }
 }
 
+/// Tools that execute code from the project or the model. The standard policy
+/// lets plain edits through, but always asks for these.
+pub fn runs_code(tool: &str) -> bool {
+    matches!(tool, "shell" | "test_run")
+}
+
 impl Approver for InteractiveApprover {
     fn decide(&self, call: &ToolCall, mutating: bool) -> Decision {
         if !mutating || self.policy == ApprovalPolicy::Yolo {
@@ -341,7 +348,7 @@ impl Approver for InteractiveApprover {
             }
         }
         if self.policy == ApprovalPolicy::Standard
-            && call.name != "shell"
+            && !runs_code(&call.name)
             && !Self::is_sensitive_target(call)
         {
             return Decision::Allow;
@@ -2203,6 +2210,17 @@ mod tests {
 
         // 5. Subsequent shell call auto-passes via session whitelist even though stdin is now EOF!
         assert_eq!(approver.decide(&shell_call, true), Decision::Allow);
+
+        // 6. `test_run` runs project code, so it asks too; nobody answers -> Deny
+        let test_call = ToolCall {
+            id: "6".into(),
+            name: "test_run".into(),
+            args: serde_json::json!({}),
+        };
+        assert!(matches!(
+            approver.decide(&test_call, true),
+            Decision::Deny(_)
+        ));
     }
 
     #[test]

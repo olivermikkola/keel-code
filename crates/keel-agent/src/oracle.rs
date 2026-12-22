@@ -365,14 +365,16 @@ impl DiagnosticOracle {
         let start = Instant::now();
         let mut cmd_str = self.resolve_test_command();
         if let Some(f) = filter {
-            let f_trim = f.trim();
-            if !f_trim.is_empty() {
-                cmd_str.push(' ');
-                cmd_str.push_str(f_trim);
-            }
+            cmd_str.push_str(&quoted_filter(f)?);
         }
 
         let mut cmd = Command::new("sh");
+        // Tests run the project's own code: keep API keys and tokens out of it.
+        for (k, _) in std::env::vars() {
+            if crate::tools::is_sensitive_env_var(&k) {
+                cmd.env_remove(&k);
+            }
+        }
         cmd.arg("-c")
             .arg(&cmd_str)
             .current_dir(&self.root)
@@ -414,6 +416,20 @@ impl DiagnosticOracle {
     }
 }
 
+/// The filter as plain words for `sh -c`. It comes from the model, so it must
+/// never be read as shell syntax, or as an option of the test program (some
+/// options name another program to run).
+fn quoted_filter(filter: &str) -> Result<String> {
+    let mut out = String::new();
+    for word in filter.split_whitespace() {
+        if word.starts_with('-') {
+            anyhow::bail!("test filter `{word}` is an option; give a test name or path");
+        }
+        out.push_str(&format!(" '{}'", word.replace('\'', r"'\''")));
+    }
+    Ok(out)
+}
+
 /// Tool enabling the agent to execute tests and receive diagnostic oracle output.
 pub struct OracleTestTool {
     pub oracle: Arc<DiagnosticOracle>,
@@ -436,8 +452,9 @@ impl Tool for OracleTestTool {
         }
     }
 
+    /// Asks like `shell` does: tests execute whatever code the project holds.
     fn mutating(&self) -> bool {
-        false
+        true
     }
 
     fn run(&self, input: &Value) -> Result<String> {
@@ -702,6 +719,36 @@ test result: FAILED. 1 passed; 1 failed; 1 ignored; 0 measured; 0 filtered out; 
     }
 
     #[test]
+    fn test_filter_is_never_shell_syntax_or_an_option() {
+        let tmp = std::env::temp_dir().join(format!("keel_oracle_filter_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let oracle = DiagnosticOracle::new(
+            tmp.clone(),
+            Some("printf '[%s]'".to_string()),
+            SentinelMode::Warn,
+        );
+        for attack in [
+            "; touch PWNED",
+            "$(touch PWNED)",
+            "`touch PWNED`",
+            "a' ; touch PWNED ; '",
+            "a && touch PWNED",
+            "a\ntouch PWNED",
+            "> PWNED",
+        ] {
+            oracle.run_tests_filtered(Some(attack)).unwrap();
+            assert!(!tmp.join("PWNED").exists(), "{attack}");
+        }
+        let plain = oracle
+            .run_tests_filtered(Some(" tests/a.py  it's "))
+            .unwrap();
+        assert_eq!(plain.raw_output, "[tests/a.py][it's]");
+        assert!(oracle.run_tests_filtered(Some("--config=x")).is_err());
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
     fn oracle_test_tool_execution_and_delta() {
         let tmp = std::env::temp_dir().join(format!("keel_oracle_tool_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
@@ -717,6 +764,7 @@ test result: FAILED. 1 passed; 1 failed; 1 ignored; 0 measured; 0 filtered out; 
             oracle: oracle.clone(),
         };
         assert_eq!(tool.spec().name, "test_run");
+        assert!(tool.needs_approval(&json!({})));
 
         let out = tool.run(&json!({})).unwrap();
         assert!(out.contains("1 passed"));
