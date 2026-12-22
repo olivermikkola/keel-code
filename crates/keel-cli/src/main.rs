@@ -3735,7 +3735,7 @@ impl Approver for AcpApprover {
             ApprovalPolicy::ReadOnly => {
                 return keel_agent::Decision::Deny("read-only mode".into());
             }
-            ApprovalPolicy::Standard if call.name != "shell" => {
+            ApprovalPolicy::Standard if !keel_agent::runs_code(&call.name) => {
                 return keel_agent::Decision::Allow;
             }
             ApprovalPolicy::Safe | ApprovalPolicy::Standard => {}
@@ -3769,7 +3769,7 @@ impl Approver for AcpApprover {
             .clone();
         let kind = match call.name.as_str() {
             "write_file" | "edit_file" | "patch_file" => "edit",
-            "shell" => "execute",
+            "shell" | "test_run" => "execute",
             _ => "other",
         };
         self.state.send_json(&json!({
