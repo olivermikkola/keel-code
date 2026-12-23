@@ -652,17 +652,17 @@ impl Tool for PatchFile {
     }
 }
 
-/// Literal substring or case-insensitive search across the workspace (skips .git, target, node_modules).
+/// Regular-expression or plain-text search across the workspace (skips .git, target, node_modules).
 pub struct Grep(pub PathBuf);
 impl Tool for Grep {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "grep".into(),
-            description: "Search files for a text pattern. Returns path:line:text. Optional `path` narrows to a subdirectory or file; optional `case_insensitive` enables case-insensitive matching.".into(),
+            description: "Search files, line by line, for a regular expression (such as `foo|bar` or `fn \\w+`) or plain text. Returns path:line:text. Optional `path` narrows to a subdirectory or file; optional `case_insensitive` enables case-insensitive matching.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "pattern": { "type": "string", "description": "Text pattern to search for" },
+                    "pattern": { "type": "string", "description": "Regular expression or plain text to search for" },
                     "path": { "type": "string", "description": "Optional subdirectory or file path to search within" },
                     "case_insensitive": { "type": "boolean", "description": "Optional boolean to ignore letter casing" }
                 },
@@ -680,21 +680,29 @@ impl Tool for Grep {
             .get("case_insensitive")
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
+        let pattern = search_pattern(pat, case_insensitive)?;
         let mut hits = Vec::new();
         let mut visited = 0usize;
-        walk(
-            &start,
-            &self.0,
-            pat,
-            case_insensitive,
-            0,
-            &mut visited,
-            &mut hits,
-        );
+        walk(&start, &self.0, &pattern, 0, &mut visited, &mut hits);
         if hits.is_empty() {
             return Ok("no matches".into());
         }
         Ok(truncate(hits.join("\n")))
+    }
+}
+
+/// Models write `foo|bar`, but also plain code such as `run(&dir)`. A line matches
+/// as either one, and a pattern that is not a valid expression is plain text.
+fn search_pattern(pat: &str, case_insensitive: bool) -> Result<regex::Regex> {
+    let build = |source: &str| {
+        regex::RegexBuilder::new(source)
+            .case_insensitive(case_insensitive)
+            .build()
+    };
+    let plain = regex::escape(pat);
+    match build(pat) {
+        Ok(_) => Ok(build(&format!("{plain}|(?:{pat})"))?),
+        Err(_) => Ok(build(&plain)?),
     }
 }
 
@@ -705,8 +713,7 @@ const MAX_GREP_VISITED: usize = 100_000;
 fn walk(
     p: &Path,
     root: &Path,
-    pat: &str,
-    case_insensitive: bool,
+    pattern: &regex::Regex,
     depth: usize,
     visited: &mut usize,
     hits: &mut Vec<String>,
@@ -738,15 +745,7 @@ fn walk(
             if e.file_type().map(|t| t.is_symlink()).unwrap_or(true) {
                 continue;
             }
-            walk(
-                &e.path(),
-                root,
-                pat,
-                case_insensitive,
-                depth + 1,
-                visited,
-                hits,
-            );
+            walk(&e.path(), root, pattern, depth + 1, visited, hits);
         }
     } else if meta.file_type().is_file() {
         if meta.len() > MAX_GREP_FILE_SIZE {
@@ -757,23 +756,13 @@ fn walk(
         };
         let reader = BufReader::new(file);
         let rel = p.strip_prefix(root).unwrap_or(p).display().to_string();
-        let pat_lower = if case_insensitive {
-            Some(pat.to_ascii_lowercase())
-        } else {
-            None
-        };
 
         for (i, line_res) in reader.lines().enumerate() {
             if hits.len() >= MAX_HITS {
                 break;
             }
             if let Ok(line) = line_res {
-                let matched = if let Some(ref pl) = pat_lower {
-                    line.to_ascii_lowercase().contains(pl)
-                } else {
-                    line.contains(pat)
-                };
-                if matched {
+                if pattern.is_match(&line) {
                     hits.push(format!("{rel}:{}:{}", i + 1, line.trim()));
                 }
             }
@@ -1876,6 +1865,34 @@ mod tests {
         assert_eq!(ci.lines().count(), 3);
 
         let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn grep_understands_expressions_and_plain_code() {
+        let ws = std::env::temp_dir().join(format!("keel-grep-expr-{}", std::process::id()));
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(
+            ws.join("a.rs"),
+            "fn run_stt(dir: &Path)\nlet x = spawn();\nstd::process::exit(1);\nlet v = a[0] + b;\nÄÄNI\n",
+        )
+        .unwrap();
+        let found = |pattern: &str, case_insensitive: bool| {
+            let out = Grep(ws.clone())
+                .run(&json!({"pattern": pattern, "case_insensitive": case_insensitive}))
+                .unwrap();
+            out.lines()
+                .filter_map(|l| l.split(':').nth(1)?.parse::<usize>().ok())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(found("spawn|process", false), [2, 3]);
+        assert_eq!(found(r"fn .*\(", false), [1]);
+        // Plain code, valid as an expression or not.
+        assert_eq!(found("a[0] + b", false), [4]);
+        assert_eq!(found("run_stt(dir", false), [1]);
+        assert_eq!(found("exit(1)", false), [3]);
+        assert_eq!(found("SPAWN|ääni", true), [2, 5]);
+        assert_eq!(found("SPAWN|ääni", false), [] as [usize; 0]);
+        std::fs::remove_dir_all(&ws).unwrap();
     }
 
     #[test]
