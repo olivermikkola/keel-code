@@ -858,6 +858,7 @@ dependencies = [
  "keel-kernel",
  "landlock",
  "libc",
+ "regex",
  "serde",
  "serde_json",
  "ureq",
