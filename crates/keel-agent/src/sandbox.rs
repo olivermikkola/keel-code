@@ -185,6 +185,9 @@ impl SandboxPolicy {
         // User-configured extra read-only paths.
         paths.extend(self.extra_read_paths.clone());
 
+        // A git worktree keeps its history in the main repository.
+        paths.extend(worktree_common_dir(&self.workspace));
+
         if self.workspace_read_only {
             paths.push(self.workspace.clone());
         }
@@ -397,6 +400,31 @@ impl SandboxPolicy {
         }
         anyhow::bail!("In-process Landlock confinement is Linux-only; use build_shell_command")
     }
+}
+
+/// The main repository's git folder when `workspace` is a linked worktree;
+/// without it every git command there fails with "not a git repository".
+///
+/// `.git` in a worktree is an ordinary file, so a downloaded project or the
+/// agent itself could point it at any folder. It counts only when the main
+/// repository, which the sandbox can't write, names this worktree back, and
+/// never when it would open a folder around the workspace.
+fn worktree_common_dir(workspace: &Path) -> Option<PathBuf> {
+    let workspace = std::fs::canonicalize(workspace).ok()?;
+    let dot_git = workspace.join(".git");
+    let pointer = std::fs::read_to_string(&dot_git).ok()?;
+    let gitdir = workspace.join(pointer.trim().strip_prefix("gitdir:")?.trim());
+    let gitdir = std::fs::canonicalize(gitdir).ok()?;
+    let worktrees = gitdir.parent()?;
+    let common = worktrees.parent()?;
+    let back = std::fs::read_to_string(gitdir.join("gitdir")).ok()?;
+    let back = std::fs::canonicalize(gitdir.join(back.trim())).ok()?;
+    let genuine = worktrees.file_name()? == "worktrees"
+        && back == dot_git
+        && !workspace.starts_with(common)
+        && common.join("HEAD").is_file()
+        && common.join("objects").is_dir();
+    genuine.then(|| common.to_path_buf())
 }
 
 /// Inside the Landlock sandbox the home folder is unreadable, so git can't
@@ -709,6 +737,64 @@ mod tests {
             "git failed in the sandbox: {}",
             String::from_utf8_lossy(&out.stderr)
         );
+    }
+
+    /// Worktrees are how Keel Desktop makes a separate copy for a Code job.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn git_works_in_a_worktree_and_a_forged_pointer_opens_nothing() {
+        let Some(home) = env::var_os("HOME").map(PathBuf::from) else {
+            return;
+        };
+        // Outside /tmp, which the sandbox can always read.
+        let base = home.join(format!(".keel-worktree-test-{}", std::process::id()));
+        let main = base.join("main");
+        let copy = base.join("copy");
+        std::fs::create_dir_all(&main).unwrap();
+        let setup = "git init -q && git -c user.name=T -c user.email=t@t.invalid commit -q \
+                     --allow-empty -m first && git worktree add -q --detach ../copy";
+        let ready = std::process::Command::new("sh")
+            .args(["-c", setup])
+            .current_dir(&main)
+            .status();
+        if !ready.is_ok_and(|s| s.success()) {
+            let _ = std::fs::remove_dir_all(&base);
+            return; // no git on this machine
+        }
+        let log = SandboxPolicy::new(&copy, true)
+            .build_shell_command("git log --oneline && git status --short", &copy)
+            .unwrap()
+            .output();
+        let genuine = worktree_common_dir(&copy);
+
+        // A project that claims to belong to someone else's repository.
+        let forged = base.join("forged");
+        std::fs::create_dir_all(&forged).unwrap();
+        std::fs::copy(copy.join(".git"), forged.join(".git")).unwrap();
+        let stolen = worktree_common_dir(&forged);
+
+        // A project folder that poses as its own git folder to open its parent.
+        let posing = base.join("worktrees/x");
+        std::fs::create_dir_all(&posing).unwrap();
+        std::fs::create_dir_all(base.join("objects")).unwrap();
+        std::fs::write(base.join("HEAD"), "ref: x\n").unwrap();
+        std::fs::write(posing.join(".git"), "gitdir: .\n").unwrap();
+        std::fs::write(posing.join("gitdir"), ".git\n").unwrap();
+        let parent = worktree_common_dir(&posing);
+
+        let main_git = std::fs::canonicalize(main.join(".git")).unwrap();
+        let _ = std::fs::remove_dir_all(&base);
+        assert_eq!(genuine, Some(main_git));
+        assert_eq!(stolen, None);
+        assert_eq!(parent, None);
+        match log {
+            Ok(out) => assert!(
+                out.status.success() && String::from_utf8_lossy(&out.stdout).contains("first"),
+                "git failed in a worktree: {}",
+                String::from_utf8_lossy(&out.stderr)
+            ),
+            Err(e) => assert!(!sandbox_active(), "confined spawn failed: {e}"),
+        }
     }
 
     #[test]
