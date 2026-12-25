@@ -480,3 +480,169 @@ fn json_and_acp_emit_subagent_lifecycle_events() {
     server.join().unwrap();
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn acp_home_probe_session_cwd_and_spec_diff_fields() {
+    let base = std::env::temp_dir().join(format!("keel-acp-compat-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let (home, project, other) = (base.join("home"), base.join("project"), base.join("other"));
+    for d in [&home, &project, &other] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    std::fs::write(project.join("existing.txt"), "v1\n").unwrap();
+    let spawn_acp = |args: &[&str]| {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_keel"));
+        c.arg("--acp")
+            .args(args)
+            .current_dir(&home)
+            .env("HOME", &home)
+            .env("KEEL_MAX_CONTEXT_TOKENS", "16384")
+            .env_remove("KEEL_BASE_URL")
+            .env_remove("KEEL_MODEL")
+            .env_remove("KEEL_API_KEY")
+            .env_remove("DEEPSEEK_API_KEY")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut guard = ChildGuard(c.spawn().unwrap());
+        let stdin = guard.0.stdin.take().unwrap();
+        let stdout = BufReader::new(guard.0.stdout.take().unwrap()).lines();
+        (guard, stdin, stdout)
+    };
+
+    // 1. Bare `keel --acp` probe from $HOME without model config answers initialize + session/new,
+    // writes no probe session logs, and still refuses to prompt inside $HOME.
+    let (mut probe, mut p_in, mut p_out) = spawn_acp(&[]);
+    let mut rpc = |msg: Value| -> Value {
+        writeln!(p_in, "{msg}").unwrap();
+        serde_json::from_str(&p_out.next().unwrap().unwrap()).unwrap()
+    };
+    let init =
+        rpc(json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":2}}));
+    assert_eq!(init["result"]["protocolVersion"], 1);
+    let h_sid = rpc(json!({"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":home}}))
+        ["result"]["sessionId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(!home.join(".keel/sessions").exists());
+    let refused = rpc(
+        json!({"jsonrpc":"2.0","id":3,"method":"session/prompt","params":{"sessionId":h_sid,"prompt":[{"type":"text","text":"hi"}]}}),
+    );
+    assert_eq!(refused["error"]["code"], -32000);
+    assert!(refused["error"]["message"]
+        .as_str()
+        .unwrap_or("")
+        .contains("refusing to use"));
+    drop(p_in);
+    assert!(probe.0.wait().unwrap().success());
+
+    // 2. Starting from $HOME with params.cwd pointing at a project writes inside that project,
+    // emits ACP-spec diff fields (oldText/newText) plus backward-compat diff, rejects cwd mismatch,
+    // and accepts empty cwd (Keel Desktop).
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = std::thread::spawn(move || {
+        for delta in [
+            json!({"tool_calls":[{"index":0,"id":"c1","function":{"name":"write_file","arguments":"{\"path\":\"hello.txt\",\"content\":\"v1\\n\"}"}}]}),
+            json!({"tool_calls":[{"index":0,"id":"c2","function":{"name":"edit_file","arguments":"{\"path\":\"existing.txt\",\"old\":\"v1\",\"new\":\"v2\"}"}}]}),
+            json!({"content":"done"}),
+        ] {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut r = BufReader::new(stream.try_clone().unwrap());
+            let mut len = 0usize;
+            let mut line = String::new();
+            while r.read_line(&mut line).unwrap() > 0 && line != "\r\n" {
+                if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    len = v.trim().parse().unwrap();
+                }
+                line.clear();
+            }
+            r.read_exact(&mut vec![0; len]).unwrap();
+            let sse = format!(
+                "data: {}\n\ndata: [DONE]\n\n",
+                json!({"choices":[{"delta":delta}]})
+            );
+            write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse}", sse.len()).unwrap();
+        }
+    });
+
+    let url = format!("http://{address}/v1");
+    let (mut child, mut c_in, mut c_out) = spawn_acp(&[
+        "--model",
+        "acp-diff",
+        "--api-key",
+        "test-only",
+        "--base-url",
+        &url,
+    ]);
+    let mut read_msg =
+        || -> Value { serde_json::from_str(&c_out.next().unwrap().unwrap()).unwrap() };
+
+    writeln!(
+        c_in,
+        "{}",
+        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1}})
+    )
+    .unwrap();
+    let _ = read_msg();
+    writeln!(
+        c_in,
+        "{}",
+        json!({"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":project}})
+    )
+    .unwrap();
+    let sid = read_msg()["result"]["sessionId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    writeln!(c_in, "{}", json!({"jsonrpc":"2.0","id":3,"method":"session/prompt","params":{"sessionId":sid,"prompt":[{"type":"text","text":"edit"}]}})).unwrap();
+
+    let mut diffs = Vec::new();
+    loop {
+        let msg = read_msg();
+        if msg["method"] == "session/update" {
+            if let Some(arr) = msg["params"]["update"]["content"].as_array() {
+                diffs.extend(arr.iter().filter(|i| i["type"] == "diff").cloned());
+            }
+        } else if msg["id"] == 3 {
+            assert_eq!(msg["result"]["stopReason"], "end_turn");
+            break;
+        }
+    }
+    assert_eq!(
+        std::fs::read_to_string(project.join("hello.txt")).unwrap(),
+        "v1\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(project.join("existing.txt")).unwrap(),
+        "v2\n"
+    );
+    assert_eq!(diffs.len(), 2, "expected 2 diff updates: {diffs:?}");
+    assert!(diffs[0]["oldText"].is_null());
+    assert_eq!(diffs[0]["newText"], "v1\n");
+    assert!(diffs[0]["diff"].as_str().unwrap().contains("+v1"));
+    assert_eq!(diffs[1]["oldText"], "v1\n");
+    assert_eq!(diffs[1]["newText"], "v2\n");
+    assert!(diffs[1]["diff"].as_str().unwrap().contains("+v2"));
+
+    writeln!(
+        c_in,
+        "{}",
+        json!({"jsonrpc":"2.0","id":4,"method":"session/new","params":{"cwd":other}})
+    )
+    .unwrap();
+    assert_eq!(read_msg()["error"]["code"], -32000);
+    writeln!(
+        c_in,
+        "{}",
+        json!({"jsonrpc":"2.0","id":5,"method":"session/new","params":{"cwd":""}})
+    )
+    .unwrap();
+    assert!(read_msg()["result"]["sessionId"].is_string());
+
+    drop(c_in);
+    assert!(child.0.wait().unwrap().success());
+    server.join().unwrap();
+    let _ = std::fs::remove_dir_all(base);
+}

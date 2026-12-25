@@ -648,11 +648,14 @@ pub struct ToolResult(pub String, pub String);
 pub struct TurnEnd(pub String);
 
 /// Emitted after `write_file` / `edit_file` / `patch_file` successfully apply
-/// (including `--shadow` overlay). Carries a unified diff for GUI Diff viewers.
+/// (including `--shadow` overlay). Carries a unified diff for GUI Diff viewers
+/// plus before/after text for ACP `diff` content blocks.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileEdit {
     pub path: String,
     pub diff: String,
+    pub old_text: Option<String>,
+    pub new_text: String,
     pub tool_call_id: Option<String>,
 }
 
@@ -1397,7 +1400,7 @@ impl Agent<'_> {
         let Some(path) = call.args.get("path").and_then(|v| v.as_str()) else {
             return;
         };
-        let Some(diff) = vfs.diff_for_path(path) else {
+        let Some((old_text, new_text, diff)) = vfs.file_change_for_path(path) else {
             return;
         };
         if diff.trim().is_empty() {
@@ -1406,6 +1409,8 @@ impl Agent<'_> {
         self.ctx.emit(&FileEdit {
             path: path.to_string(),
             diff,
+            old_text,
+            new_text,
             tool_call_id: Some(call.id.clone()),
         });
     }

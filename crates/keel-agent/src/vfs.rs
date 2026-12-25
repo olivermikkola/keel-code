@@ -437,10 +437,32 @@ impl TransactionalVfs {
 
     /// Unified diff for a single repo-relative path, if it has uncommitted changes.
     pub fn diff_for_path(&self, rel_path: &str) -> Option<String> {
+        self.file_change_for_path(rel_path).map(|(_, _, diff)| diff)
+    }
+
+    /// Before/after text and unified diff for a single repo-relative path, if changed.
+    pub fn file_change_for_path(&self, rel_path: &str) -> Option<(Option<String>, String, String)> {
         let (_, rel) = self.normalize_rel(Path::new(rel_path)).ok()?;
         let guard = self.journal.lock().ok()?;
         let entry = guard.entries.get(&rel)?;
-        Self::entry_unified_diff(self.mode, &self.root, &rel, entry)
+        let current = if self.mode == VfsMode::MaterializedCow {
+            std::fs::read_to_string(self.root.join(&rel)).ok()
+        } else {
+            entry.staged_content.clone()
+        };
+        if current == entry.original_content {
+            return None;
+        }
+        let old_text = entry.original_content.clone();
+        let new_text = current.clone().unwrap_or_default();
+        let diff = format_simple_unified_diff(
+            &rel,
+            old_text.is_some(),
+            current.is_some(),
+            old_text.as_deref().unwrap_or(""),
+            &new_text,
+        );
+        Some((old_text, new_text, diff))
     }
 
     fn entry_unified_diff(

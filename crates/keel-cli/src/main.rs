@@ -1970,8 +1970,22 @@ fn main() -> anyhow::Result<()> {
     args.extend(literal_tail);
     let mut prompt = args.join(" ");
 
+    let cancel = keel_agent::CancelToken::new();
+    let explicit_log_opt = log_opt.clone();
+    let acp_boot = if acp_mode && !dump_config {
+        match acp_wait_for_first_prompt(&cancel, root_opt.as_deref(), explicit_log_opt.as_deref())?
+        {
+            Some(boot) => Some(boot),
+            None => return Ok(()),
+        }
+    } else {
+        None
+    };
+
     let mut needs_project_pick = false;
-    let root = if bench_mode {
+    let root = if let Some(ref boot) = acp_boot {
+        boot.first_root.clone()
+    } else if bench_mode {
         std::env::temp_dir()
     } else if tui_mode && root_opt.is_none() {
         let cwd = std::env::current_dir()?;
@@ -1993,6 +2007,9 @@ fn main() -> anyhow::Result<()> {
             }
         })?
     };
+    if let Some(ref boot) = acp_boot {
+        log_opt = Some(boot.first_log.clone());
+    }
     if !bench_mode && !needs_project_pick {
         keep_keel_state_out_of_git(&root);
     }
@@ -2063,6 +2080,9 @@ fn main() -> anyhow::Result<()> {
                         json!({"type":"done","status":"error","error":format!("{error:#}")})
                     );
                 }
+                if let Some(ref boot) = acp_boot {
+                    boot.send_first_prompt_error(error);
+                }
             })?;
             model_opt = Some(started.model_id.clone());
             base_url_opt = Some(started.base_url.clone());
@@ -2087,6 +2107,9 @@ fn main() -> anyhow::Result<()> {
                     "{}",
                     json!({"type":"done","status":"error","error":format!("{error:#}")})
                 );
+            }
+            if let Some(ref boot) = acp_boot {
+                boot.send_first_prompt_error(&error);
             }
             return Err(error);
         }
@@ -2114,7 +2137,6 @@ fn main() -> anyhow::Result<()> {
 
     let streaming_sentinel = Arc::new(StreamingSentinel::default());
     let prewarm_engine = Arc::new(PrewarmEngine::new(root.clone()));
-    let cancel = keel_agent::CancelToken::new();
 
     let primary_llm: Arc<dyn Llm> = Arc::new(OpenAiCompat {
         base_url: base_url.clone(),
@@ -2279,11 +2301,10 @@ fn main() -> anyhow::Result<()> {
         .as_ref()
         .map(SessionLog::file)
         .unwrap_or_else(SessionLog::none);
-    let acp_state = if acp_mode {
-        Some(Arc::new(AcpState::new()))
-    } else {
-        None
-    };
+    let acp_state = acp_boot
+        .as_ref()
+        .map(|b| b.state.clone())
+        .or_else(|| acp_mode.then(|| Arc::new(AcpState::new())));
     let approver: Arc<dyn Approver> = if yolo {
         Arc::new(AllowAll)
     } else if read_only {
@@ -2526,14 +2547,14 @@ fn main() -> anyhow::Result<()> {
         text: sys_text.clone(),
     }];
 
-    if let Some(st) = acp_state {
+    if let Some(boot) = acp_boot {
         return run_acp_stdio(
             &ctx,
             &root,
             &cancel,
-            st,
+            boot,
             &sys_text,
-            log_opt.as_deref(),
+            explicit_log_opt.as_deref(),
             steps_opt,
         );
     }
@@ -3695,7 +3716,18 @@ impl Plugin for AcpEventSink {
         });
         let st = self.0.clone();
         s.on::<keel_agent::FileEdit, _>(move |fe| {
-            st.emit_update(json!({"sessionUpdate":"tool_call_update","toolCallId":fe.tool_call_id.as_deref().unwrap_or(""),"status":"completed","content":[{"type":"diff","path":fe.path,"diff":fe.diff}]}));
+            st.emit_update(json!({
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": fe.tool_call_id.as_deref().unwrap_or(""),
+                "status": "completed",
+                "content": [{
+                    "type": "diff",
+                    "path": fe.path,
+                    "oldText": fe.old_text,
+                    "newText": fe.new_text,
+                    "diff": fe.diff,
+                }]
+            }));
         });
         let st = self.0.clone();
         s.on::<keel_agent::TurnSummary, _>(move |summary| {
@@ -3848,17 +3880,17 @@ fn extract_acp_prompt_text(prompt: &serde_json::Value) -> String {
     String::new()
 }
 
-fn run_acp_stdio(
-    ctx: &Context,
-    root: &std::path::Path,
+/// Handle `initialize`, `session/new`, and `session/load` before touching the
+/// workspace or starting a local model server, so ACP client health probes run
+/// from `$HOME` without failing or spawning `llama-server`.
+fn acp_wait_for_first_prompt(
     cancel: &keel_agent::CancelToken,
-    state: Arc<AcpState>,
-    sys_text: &str,
+    root_opt: Option<&str>,
     default_log: Option<&str>,
-    steps_opt: Option<usize>,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Option<AcpBootstrap>> {
     use std::io::BufRead;
 
+    let state = Arc::new(AcpState::new());
     let (req_tx, req_rx) = std::sync::mpsc::channel::<serde_json::Value>();
     let reader_state = state.clone();
     let reader_cancel = cancel.clone();
@@ -3903,14 +3935,60 @@ fn run_acp_stdio(
             .clear();
     });
 
-    let mut sessions: std::collections::HashMap<String, Vec<Message>> =
-        std::collections::HashMap::new();
-    let mut seq: u64 = 0;
+    acp_drive_loop(
+        state,
+        req_rx,
+        std::collections::HashMap::new(),
+        0,
+        None,
+        cancel,
+        root_opt,
+        default_log,
+        None,
+    )
+}
 
-    for req in req_rx {
+#[allow(clippy::too_many_arguments)]
+fn acp_drive_loop(
+    state: Arc<AcpState>,
+    req_rx: std::sync::mpsc::Receiver<serde_json::Value>,
+    mut sessions: std::collections::HashMap<String, AcpSessionState>,
+    mut seq: u64,
+    mut pending_first: Option<serde_json::Value>,
+    cancel: &keel_agent::CancelToken,
+    root_opt: Option<&str>,
+    default_log: Option<&str>,
+    runtime: Option<(&Context, &std::path::Path, &str, usize)>,
+) -> anyhow::Result<Option<AcpBootstrap>> {
+    loop {
+        let req = match pending_first.take() {
+            Some(r) => r,
+            None => match req_rx.recv() {
+                Ok(r) => r,
+                Err(_) => return Ok(None),
+            },
+        };
         let id = req.get("id").cloned();
         let method = req.get("method").and_then(|v| v.as_str()).unwrap_or("");
         let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
+
+        let check_active_cwd = |active_root: &std::path::Path| -> Result<(), (i32, String)> {
+            let Some(cwd) = acp_non_empty(&params, "cwd") else {
+                return Ok(());
+            };
+            match workspace_root(Some(cwd)) {
+                Ok(r) if r == active_root => Ok(()),
+                Ok(r) => Err((
+                    -32000,
+                    format!(
+                        "session cwd {} differs from active workspace {}",
+                        r.display(),
+                        active_root.display()
+                    ),
+                )),
+                Err(e) => Err((-32000, format!("{e:#}"))),
+            }
+        };
 
         let reply = match method {
             "initialize" => Ok(json!({
@@ -3931,89 +4009,120 @@ fn run_acp_stdio(
                     }
                 }
             })),
-            "session/new" => {
-                seq += 1;
-                let ts = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_millis())
-                    .unwrap_or(0);
-                let sid = format!("acp_{ts}_{seq}");
-                state.set_session(&sid);
-                sessions.insert(
-                    sid.clone(),
-                    vec![Message::System {
-                        text: sys_text.to_string(),
-                    }],
-                );
-                let log_path = params
-                    .get("logPath")
-                    .and_then(|v| v.as_str())
-                    .map(String::from)
-                    .or_else(|| default_log.map(String::from))
-                    .unwrap_or_else(|| {
-                        let base = std::env::var("HOME")
-                            .map(|h| std::path::PathBuf::from(h).join(".keel/sessions"))
-                            .unwrap_or_else(|_| root.join(".keel/sessions"));
-                        base.join(format!("{sid}.jsonl"))
-                            .to_string_lossy()
-                            .into_owned()
-                    });
-                let _ = SessionLog::file(&log_path).append(
-                    "session_start",
-                    json!({"session_id": sid, "protocol": "acp"}),
-                );
-                Ok(json!({ "sessionId": sid }))
-            }
-            "session/load" => {
-                let sid = params
-                    .get("sessionId")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string();
-                let log_path = params
-                    .get("logPath")
-                    .and_then(|v| v.as_str())
-                    .map(std::path::PathBuf::from)
-                    .or_else(|| default_log.map(std::path::PathBuf::from))
-                    .unwrap_or_else(|| {
-                        let base = std::env::var("HOME")
-                            .map(|h| std::path::PathBuf::from(h).join(".keel/sessions"))
-                            .unwrap_or_else(|_| root.join(".keel/sessions"));
-                        base.join(format!("{sid}.jsonl"))
-                    });
-                match SessionLog::read_history(&log_path) {
-                    Ok(prev) => {
-                        let mut hist = vec![Message::System {
-                            text: sys_text.to_string(),
-                        }];
-                        hist.extend(prev);
-                        state.set_session(&sid);
-                        sessions.insert(sid.clone(), hist);
-                        Ok(json!({ "sessionId": sid }))
+            "session/new" => match runtime.map_or(Ok(()), |(_, root, _, _)| check_active_cwd(root))
+            {
+                Err(e) => Err(e),
+                Ok(()) => {
+                    seq += 1;
+                    let ts = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_millis())
+                        .unwrap_or(0);
+                    let sid = format!("acp_{ts}_{seq}");
+                    state.set_session(&sid);
+                    let explicit_log = acp_non_empty(&params, "logPath");
+                    let log_path = explicit_log
+                        .clone()
+                        .unwrap_or_else(|| acp_default_log_path(&sid, default_log));
+                    let log_started =
+                        runtime.is_some() || explicit_log.is_some() || default_log.is_some();
+                    if log_started {
+                        let _ = SessionLog::file(&log_path).append(
+                            "session_start",
+                            json!({"session_id": sid, "protocol": "acp"}),
+                        );
                     }
-                    Err(e) => Err((-32000, format!("failed to load session {sid}: {e:#}"))),
+                    let history = runtime
+                        .map(|(_, _, sys, _)| vec![Message::System { text: sys.into() }])
+                        .unwrap_or_default();
+                    sessions.insert(
+                        sid.clone(),
+                        AcpSessionState {
+                            requested_cwd: acp_non_empty(&params, "cwd"),
+                            log_path,
+                            log_started,
+                            history,
+                        },
+                    );
+                    Ok(json!({ "sessionId": sid }))
+                }
+            },
+            "session/load" => {
+                match runtime.map_or(Ok(()), |(_, root, _, _)| check_active_cwd(root)) {
+                    Err(e) => Err(e),
+                    Ok(()) => {
+                        let sid = params["sessionId"].as_str().unwrap_or("").to_string();
+                        let log_path = acp_non_empty(&params, "logPath")
+                            .unwrap_or_else(|| acp_default_log_path(&sid, default_log));
+                        match SessionLog::read_history(std::path::Path::new(&log_path)) {
+                            Ok(prev) => {
+                                let mut history = runtime
+                                    .map(|(_, _, sys, _)| {
+                                        vec![Message::System { text: sys.into() }]
+                                    })
+                                    .unwrap_or_default();
+                                history.extend(prev);
+                                state.set_session(&sid);
+                                sessions.insert(
+                                    sid.clone(),
+                                    AcpSessionState {
+                                        requested_cwd: acp_non_empty(&params, "cwd"),
+                                        log_path,
+                                        log_started: true,
+                                        history,
+                                    },
+                                );
+                                Ok(json!({ "sessionId": sid }))
+                            }
+                            Err(e) => Err((-32000, format!("failed to load session {sid}: {e:#}"))),
+                        }
+                    }
                 }
             }
             "session/prompt" => {
-                let sid = params
-                    .get("sessionId")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string();
-                let text = extract_acp_prompt_text(&params["prompt"]);
-                if let Some(history) = sessions.get_mut(&sid) {
-                    state.set_session(&sid);
-                    cancel.reset();
-                    match Agent::run_from_context(ctx, history, &text, steps_opt.unwrap_or(16)) {
-                        Ok(_) => Ok(json!({ "stopReason": "end_turn" })),
-                        Err(e) if cancel.is_cancelled() => {
-                            let _ = e;
-                            Ok(json!({ "stopReason": "cancelled" }))
+                let sid = params["sessionId"].as_str().unwrap_or("").to_string();
+                match (runtime, sessions.get_mut(&sid)) {
+                    (_, None) => Err((-32602, format!("unknown sessionId: {sid}"))),
+                    (None, Some(sess)) => {
+                        let root_arg = sess
+                            .requested_cwd
+                            .clone()
+                            .or_else(|| root_opt.map(String::from));
+                        match workspace_root(root_arg) {
+                            Ok(first_root) => {
+                                if !sess.log_started {
+                                    let _ = SessionLog::file(&sess.log_path).append(
+                                        "session_start",
+                                        json!({"session_id": sid, "protocol": "acp"}),
+                                    );
+                                    sess.log_started = true;
+                                }
+                                let first_log = sess.log_path.clone();
+                                return Ok(Some(AcpBootstrap {
+                                    state,
+                                    req_rx,
+                                    sessions,
+                                    seq,
+                                    first_prompt: req,
+                                    first_root,
+                                    first_log,
+                                }));
+                            }
+                            Err(e) => Err((-32000, format!("{e:#}"))),
                         }
-                        Err(e) => Err((-32000, format!("{e:#}"))),
                     }
-                } else {
-                    Err((-32602, format!("unknown sessionId: {sid}")))
+                    (Some((ctx, _, _, steps)), Some(sess)) => {
+                        let text = extract_acp_prompt_text(&params["prompt"]);
+                        state.set_session(&sid);
+                        cancel.reset();
+                        match Agent::run_from_context(ctx, &mut sess.history, &text, steps) {
+                            Ok(_) => Ok(json!({ "stopReason": "end_turn" })),
+                            Err(_) if cancel.is_cancelled() => {
+                                Ok(json!({ "stopReason": "cancelled" }))
+                            }
+                            Err(e) => Err((-32000, format!("{e:#}"))),
+                        }
+                    }
                 }
             }
             other => Err((-32601, format!("method not found: {other}"))),
@@ -4031,7 +4140,87 @@ fn run_acp_stdio(
             state.send_json(&msg);
         }
     }
+}
+
+fn run_acp_stdio(
+    ctx: &Context,
+    root: &std::path::Path,
+    cancel: &keel_agent::CancelToken,
+    mut boot: AcpBootstrap,
+    sys_text: &str,
+    default_log: Option<&str>,
+    steps_opt: Option<usize>,
+) -> anyhow::Result<()> {
+    for sess in boot.sessions.values_mut() {
+        sess.history.insert(
+            0,
+            Message::System {
+                text: sys_text.into(),
+            },
+        );
+    }
+    acp_drive_loop(
+        boot.state,
+        boot.req_rx,
+        boot.sessions,
+        boot.seq,
+        Some(boot.first_prompt),
+        cancel,
+        None,
+        default_log,
+        Some((ctx, root, sys_text, steps_opt.unwrap_or(16))),
+    )?;
     Ok(())
+}
+
+struct AcpSessionState {
+    requested_cwd: Option<String>,
+    log_path: String,
+    log_started: bool,
+    history: Vec<Message>,
+}
+
+struct AcpBootstrap {
+    state: Arc<AcpState>,
+    req_rx: std::sync::mpsc::Receiver<serde_json::Value>,
+    sessions: std::collections::HashMap<String, AcpSessionState>,
+    seq: u64,
+    first_prompt: serde_json::Value,
+    first_root: std::path::PathBuf,
+    first_log: String,
+}
+
+impl AcpBootstrap {
+    fn send_first_prompt_error(&self, error: &anyhow::Error) {
+        if let Some(req_id) = self.first_prompt.get("id") {
+            self.state.send_json(&json!({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": { "code": -32000, "message": format!("{error:#}") }
+            }));
+        }
+    }
+}
+
+fn acp_non_empty(params: &serde_json::Value, key: &str) -> Option<String> {
+    params
+        .get(key)
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+}
+
+fn acp_default_log_path(sid: &str, default_log: Option<&str>) -> String {
+    if let Some(p) = default_log {
+        return p.to_string();
+    }
+    let base = std::env::var("HOME")
+        .map(|h| std::path::PathBuf::from(h).join(".keel/sessions"))
+        .unwrap_or_else(|_| std::env::temp_dir().join("keel-sessions"));
+    base.join(format!("{sid}.jsonl"))
+        .to_string_lossy()
+        .into_owned()
 }
 
 #[cfg(test)]
