@@ -137,6 +137,8 @@ pub struct Config {
     pub steps: Option<usize>,
     pub max_context_tokens: Option<usize>,
     pub prompt: Option<String>,
+    /// Session to open at the start (`keel resume`).
+    pub resume: Option<PathBuf>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -2961,6 +2963,26 @@ fn scan_sessions() -> Vec<SessionMeta> {
     sessions
 }
 
+/// The newest session whose last task ran in `root`.
+pub fn last_session_in(root: &Path) -> Option<PathBuf> {
+    let root = root.to_str()?;
+    scan_sessions()
+        .into_iter()
+        .map(|session| session.path)
+        .find(|path| session_root(path).as_deref() == Some(root))
+}
+
+fn session_root(path: &Path) -> Option<String> {
+    let file = std::fs::File::open(path).ok()?;
+    BufReader::new(file)
+        .lines()
+        .map_while(Result::ok)
+        .filter_map(|line| serde_json::from_str::<Value>(&line).ok())
+        .filter(|value| value["kind"] == "user")
+        .filter_map(|value| value["data"]["root"].as_str().map(String::from))
+        .last()
+}
+
 fn session_title_and_turns(path: &Path) -> (String, usize) {
     let Ok(file) = std::fs::File::open(path) else {
         return (file_stem(path), 0);
@@ -3426,8 +3448,15 @@ pub fn run(config: Config) -> Result<()> {
         anyhow::bail!("keel tui needs an interactive terminal (stdout is not a TTY)");
     }
     let initial_prompt = config.prompt.clone();
+    let resume = config.resume.clone();
     let mut app = App::new(config);
     app.scan_sessions();
+    if let Some(path) = resume {
+        if let Some(index) = app.sessions.iter().position(|s| s.path == path) {
+            app.load_session(index);
+            app.focus = Focus::Composer;
+        }
+    }
     if let Some(prompt) = initial_prompt {
         app.start_turn(prompt);
     }

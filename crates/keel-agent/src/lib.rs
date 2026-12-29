@@ -433,18 +433,29 @@ pub const MAX_LOG_MESSAGES: usize = 50_000;
 #[derive(Clone)]
 pub struct SessionLog {
     path: Option<PathBuf>,
+    root: Option<PathBuf>,
 }
 
 impl SessionLog {
     pub fn file(path: impl Into<PathBuf>) -> Self {
         Self {
             path: Some(path.into()),
+            root: None,
         }
     }
     pub fn none() -> Self {
-        Self { path: None }
+        Self {
+            path: None,
+            root: None,
+        }
     }
-    pub fn append(&self, kind: &str, data: Value) -> Result<()> {
+    /// Note the project folder with each task, so `keel resume` can find the
+    /// sessions that belong to it.
+    pub fn with_root(mut self, root: impl Into<PathBuf>) -> Self {
+        self.root = Some(root.into());
+        self
+    }
+    pub fn append(&self, kind: &str, mut data: Value) -> Result<()> {
         let Some(p) = &self.path else { return Ok(()) };
         if let Some(dir) = p.parent() {
             std::fs::create_dir_all(dir)?;
@@ -453,6 +464,9 @@ impl SessionLog {
             .create(true)
             .append(true)
             .open(p)?;
+        if let (Some(root), "user") = (&self.root, kind) {
+            data["root"] = root.display().to_string().into();
+        }
         let ts = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)?
             .as_millis() as u64;
