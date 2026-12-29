@@ -47,6 +47,7 @@ mod args;
 mod bench;
 mod line_reader;
 mod tui;
+mod update;
 use line_reader::LineReader;
 
 /// Live terminal output: answer text on stdout, reasoning dimmed on stderr.
@@ -326,6 +327,7 @@ fn print_usage() {
   keel subagent "prompt" [opts]    run isolated read-only subagent query (roles: researcher, navigator, auditor)
   keel repomap [options]           ranked repository map
   keel bench [filter] [--runs N] [--json] run benchmark suite
+  keel update [--check]            update keel, and Keel Desktop if installed
   keel --version                   print version
 
 options:
@@ -1738,6 +1740,10 @@ fn main() -> anyhow::Result<()> {
     if take_flag(&mut args, "--version") || take_flag(&mut args, "-V") {
         println!("keel {}", env!("CARGO_PKG_VERSION"));
         return Ok(());
+    }
+
+    if update::is_update_command(&args) {
+        return update::run(&args[1..]);
     }
 
     let root_opt = take_opt(&mut args, "--root");

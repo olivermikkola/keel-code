@@ -10,7 +10,7 @@ model on your own machine (2–27B, for example Bonsai or Qwen on llama.cpp), sa
 what you want changed, and it reads, edits and tests code while you approve the
 risky parts. Think Claude Code, except the model is yours.
 
-It is early: version 0.0.1, built from source, no packaged releases yet.
+It is early: version 0.1.0, for Linux and macOS.
 
 ## What it does
 
@@ -39,6 +39,14 @@ export KEEL_BASE_URL=http://localhost:8080/v1 KEEL_MODEL=bonsai-9b
 ./target/release/keel tui                     # the terminal app
 ./target/release/keel bench --runs 3          # smoke-test your model
 ```
+
+Once a release is on [GitHub Releases](https://github.com/olivermikkola/keel-code/releases),
+you can use its ready-made binary instead of building: save the file for your
+computer as `~/.local/bin/keel` and run `chmod +x ~/.local/bin/keel`.
+
+`keel update` then installs the newest signed release, and updates Keel Desktop
+too if you have it (`--check` only looks). A build inside this repository is
+left alone: use `git pull` and `cargo build --release`.
 
 You can also save the server and model in `~/.keel/config.json`. For a hosted
 API, set `DEEPSEEK_API_KEY`, or pass `--base-url` and `--api-key`.
