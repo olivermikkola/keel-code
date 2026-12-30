@@ -12,7 +12,8 @@ so this file is short on purpose.
 2. Run `scripts/check.sh`. It must pass.
 3. Prove the change with a **real run** of the `keel` binary (not only unit
    tests). Paste the command and its output into the PR's `## Proof` section.
-   A test that only checks a constant or a list is not proof.
+   A test that only checks a constant or a list is not proof. If nothing under
+   `crates/` changed, any real run that shows the change works will do.
 
 CI (`pr-gate` job) checks 3.
 
@@ -30,10 +31,8 @@ Leave these alone unless Oliver asked for the work or you are fixing a bug:
   for review, not draft.
 - Put real-run output under `## Proof`. A test of a constant is not proof. Say
   plainly what was not tested.
-- Then merge it yourself; don't leave it waiting for Oliver. Public repos: every
-  check on the latest commit has run and passed. Private repos: hosted CI may be
-  blocked by billing, so real local checks that ran and passed are enough, unless
-  this repo has a CI mirror. A billing failure is not a code failure.
+- Then merge it yourself once every check on the latest commit has run and passed;
+  don't leave it waiting for Oliver. Fix failing checks.
 - If something can't be proved, leave the PR open and say what is missing.
 - Still ask first: deleting data, changing access or keys, restarting services in
   use, or publishing anything outside GitHub PR work. Never print secrets.
