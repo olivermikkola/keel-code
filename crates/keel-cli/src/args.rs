@@ -80,6 +80,10 @@ pub const SUBCOMMANDS: &[&str] = &[
     "subagent",
     "bench",
     "update",
+    "resume",
+    "doctor",
+    "help",
+    "version",
 ];
 
 /// Removes and returns everything after the first literal `--`, which lets

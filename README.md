@@ -37,6 +37,8 @@ cargo build --release
 export KEEL_BASE_URL=http://localhost:8080/v1 KEEL_MODEL=bonsai-9b
 ./target/release/keel "explain this repo"     # one task, in the current folder
 ./target/release/keel tui                     # the terminal app
+./target/release/keel resume                  # continue the last session in this folder
+./target/release/keel doctor                  # check your setup and how to fix it
 ./target/release/keel bench --runs 3          # smoke-test your model
 ```
 
@@ -47,6 +49,8 @@ computer as `~/.local/bin/keel` and run `chmod +x ~/.local/bin/keel`.
 `keel update` then installs the newest signed release, and updates Keel Desktop
 too if you have it (`--check` only looks). A build inside this repository is
 left alone: use `git pull` and `cargo build --release`.
+
+`keel help` lists the everyday commands, and `keel help --all` everything.
 
 You can also save the server and model in `~/.keel/config.json`. For a hosted
 API, set `DEEPSEEK_API_KEY`, or pass `--base-url` and `--api-key`.
