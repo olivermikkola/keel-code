@@ -10,8 +10,6 @@ in a fenced code block. Unit tests alone do not count. CI fails without it. -->
 ## Checks
 
 - [ ] `scripts/check.sh` passes
-- [ ] At most 600 changed lines (or Oliver added `large-pr`)
-- [ ] No new modules or subcommands (or Oliver added `new-feature-approved`)
 
 ## Follow-ups
 
