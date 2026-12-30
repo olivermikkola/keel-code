@@ -79,6 +79,7 @@ pub const SUBCOMMANDS: &[&str] = &[
     "repomap",
     "subagent",
     "bench",
+    "update",
     "resume",
     "doctor",
     "help",

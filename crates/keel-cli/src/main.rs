@@ -48,6 +48,7 @@ mod bench;
 mod doctor;
 mod line_reader;
 mod tui;
+mod update;
 use line_reader::LineReader;
 
 /// Live terminal output: answer text on stdout, reasoning dimmed on stderr.
@@ -308,6 +309,7 @@ const SHORT_HELP: &str = r#"Keel is a coding agent for the model on your own com
   keel undo               put files back as they were before the last change
   keel doctor             check your setup and say how to fix it
   keel bench              try your model on a few small tasks
+  keel update             get the newest version, of Keel Desktop too
 
 Useful options:
   --read-only             look, but change nothing
@@ -343,6 +345,7 @@ const FULL_HELP: &str = r#"usage:
   keel subagent "prompt" [opts]    run isolated read-only subagent query (roles: researcher, navigator, auditor)
   keel repomap [options]           ranked repository map
   keel bench [filter] [--runs N] [--json] run benchmark suite
+  keel update [--check]            update keel, and Keel Desktop if installed
   keel resume [options]            open the last session from this folder in the cockpit
   keel doctor                      check the model server, settings, sandbox and git
   keel help [command | --all]      everyday commands, one command, or everything
@@ -1817,6 +1820,10 @@ fn main() -> anyhow::Result<()> {
     if take_flag(&mut args, "--version") || take_flag(&mut args, "-V") || args == ["version"] {
         println!("keel {}", env!("CARGO_PKG_VERSION"));
         return Ok(());
+    }
+
+    if update::is_update_command(&args) {
+        return update::run(&args[1..]);
     }
 
     let root_opt = take_opt(&mut args, "--root");
