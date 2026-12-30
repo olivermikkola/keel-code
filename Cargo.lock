@@ -875,6 +875,7 @@ dependencies = [
  "libc",
  "ratatui",
  "serde_json",
+ "ureq",
 ]
 
 [[package]]

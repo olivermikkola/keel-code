@@ -79,6 +79,10 @@ pub const SUBCOMMANDS: &[&str] = &[
     "repomap",
     "subagent",
     "bench",
+    "resume",
+    "doctor",
+    "help",
+    "version",
 ];
 
 /// Removes and returns everything after the first literal `--`, which lets

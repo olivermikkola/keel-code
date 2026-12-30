@@ -45,6 +45,7 @@ use std::sync::Arc;
 
 mod args;
 mod bench;
+mod doctor;
 mod line_reader;
 mod tui;
 use line_reader::LineReader;
@@ -299,9 +300,25 @@ Prefix with `//` to send a prompt starting with `/` to the model.
 Anything else is sent to the model.
 ";
 
-fn print_usage() {
-    eprintln!(
-        r#"usage:
+const SHORT_HELP: &str = r#"Keel is a coding agent for the model on your own computer.
+
+  keel                    open the terminal app in this folder
+  keel "fix the test"     do one task, then stop
+  keel resume             continue the last session from this folder
+  keel undo               put files back as they were before the last change
+  keel doctor             check your setup and say how to fix it
+  keel bench              try your model on a few small tasks
+
+Useful options:
+  --read-only             look, but change nothing
+  --yolo                  don't ask before changes and commands
+  --model <name>, --base-url <url>    use another model or server
+
+keel help <command>       one command, for example `keel help patch`
+keel help --all           every command and option
+"#;
+
+const FULL_HELP: &str = r#"usage:
   keel                             terminal cockpit (same as `keel tui`) when run by hand
   keel [options] "prompt"          run one-shot agent turn
   keel run [options] "prompt"      explicit run command
@@ -326,7 +343,10 @@ fn print_usage() {
   keel subagent "prompt" [opts]    run isolated read-only subagent query (roles: researcher, navigator, auditor)
   keel repomap [options]           ranked repository map
   keel bench [filter] [--runs N] [--json] run benchmark suite
-  keel --version                   print version
+  keel resume [options]            open the last session from this folder in the cockpit
+  keel doctor                      check the model server, settings, sandbox and git
+  keel help [command | --all]      everyday commands, one command, or everything
+  keel version                     print version (same as --version)
 
 options:
   --model <name>                   LLM model identifier (e.g. kat-coder, bonsai-9b, deepseek-chat)
@@ -367,8 +387,58 @@ options:
   --log <file>                     session JSONL log path
   --resume <file>                  resume session from previous JSONL log
   --dump-config                    display composed kernel plugin tree
-  --profile <name>                 plugin profile (minimal, standard, full; or KEEL_PROFILE / config.json)"#
-    );
+  --profile <name>                 plugin profile (minimal, standard, full; or KEEL_PROFILE / config.json)
+"#;
+
+/// Options that only make sense with one command, shown in its help.
+fn command_options(command: &str) -> &'static [&'static str] {
+    match command {
+        "patch" | "edit" => &["--dry-run"],
+        "bench" => &["--runs <N>", "--model", "--base-url", "--json"],
+        "speculate" => &["--candidates", "--verify", "--apply"],
+        "subagent" => &["--role", "--steps"],
+        "daemon" => &["--listen", "--socket", "--auth-token"],
+        _ => &[],
+    }
+}
+
+/// The parts of the full help about one command, or `None` if there is no such command.
+fn command_help(command: &str) -> Option<String> {
+    let (commands, options) = FULL_HELP.split_once("\noptions:\n")?;
+    let usage: Vec<&str> = commands
+        .lines()
+        .filter(|l| l.split_whitespace().nth(1) == Some(command))
+        .collect();
+    if usage.is_empty() || command.starts_with(['-', '[', '"']) {
+        return None;
+    }
+    let wanted = command_options(command);
+    let options: Vec<&str> = options
+        .lines()
+        .filter(|l| wanted.iter().any(|w| l.trim_start().starts_with(w)))
+        .collect();
+    let mut help = format!("usage:\n{}\n", usage.join("\n"));
+    if !options.is_empty() {
+        help.push_str(&format!("\noptions:\n{}\n", options.join("\n")));
+    }
+    if matches!(command, "run" | "repl" | "tui" | "resume") {
+        help.push_str("\nThe options are listed in `keel help --all`.\n");
+    }
+    Some(help)
+}
+
+/// What `keel help ...` or `keel ... --help` prints. `None` when the words are
+/// a task, such as "help me fix this".
+fn help_text(args: &[String]) -> Option<String> {
+    let asked = args.first().is_some_and(|a| a == "help");
+    let words = if asked { &args[1..] } else { args };
+    match words {
+        [] => Some(SHORT_HELP.into()),
+        [all] if all == "--all" => Some(FULL_HELP.into()),
+        [command] if asked => command_help(command),
+        [command, ..] if !asked => Some(command_help(command).unwrap_or_else(|| SHORT_HELP.into())),
+        _ => None,
+    }
 }
 
 fn cli_patch(mut args: Vec<String>) -> anyhow::Result<()> {
@@ -1732,10 +1802,19 @@ fn main() -> anyhow::Result<()> {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
 
     if take_flag(&mut args, "--help") || take_flag(&mut args, "-h") {
-        print_usage();
+        print!("{}", help_text(&args).unwrap_or_else(|| SHORT_HELP.into()));
         return Ok(());
     }
-    if take_flag(&mut args, "--version") || take_flag(&mut args, "-V") {
+    if args.first().is_some_and(|a| a == "help") {
+        if let Some(text) = help_text(&args) {
+            print!("{text}");
+            return Ok(());
+        }
+    }
+    if args == ["doctor"] {
+        std::process::exit(i32::from(doctor::run() > 0));
+    }
+    if take_flag(&mut args, "--version") || take_flag(&mut args, "-V") || args == ["version"] {
         println!("keel {}", env!("CARGO_PKG_VERSION"));
         return Ok(());
     }
@@ -1909,6 +1988,17 @@ fn main() -> anyhow::Result<()> {
     if tui_mode {
         args.remove(0);
     }
+    // `keel resume` alone; "resume the refactor" is a task.
+    let resume_last = args == ["resume"]
+        && literal_tail.is_empty()
+        && !interactive
+        && !json_mode
+        && !acp_mode
+        && resume_opt.is_none();
+    if resume_last {
+        args.clear();
+    }
+    let tui_mode = tui_mode || resume_last;
     // `keel` typed by hand with nothing else opens the cockpit, not the bare
     // line REPL (still `keel repl` / `-i`). Pipes and scripts are unchanged.
     let tui_mode = tui_mode || {
@@ -2010,6 +2100,20 @@ fn main() -> anyhow::Result<()> {
     if let Some(ref boot) = acp_boot {
         log_opt = Some(boot.first_log.clone());
     }
+    let resume_session = if resume_last {
+        anyhow::ensure!(
+            !needs_project_pick,
+            "`keel resume` continues the last session from a project folder. Go to it first: cd <project>"
+        );
+        Some(tui::last_session_in(&root).with_context(|| {
+            format!(
+                "no earlier session is known for {}. Sessions from before this keel version did not note their folder; open those from the log book in `keel tui`",
+                root.display()
+            )
+        })?)
+    } else {
+        None
+    };
     if !bench_mode && !needs_project_pick {
         keep_keel_state_out_of_git(&root);
     }
@@ -2132,6 +2236,7 @@ fn main() -> anyhow::Result<()> {
             steps: steps_opt,
             max_context_tokens,
             prompt: (!prompt.trim().is_empty()).then_some(prompt),
+            resume: resume_session,
         });
     }
 
@@ -2299,7 +2404,7 @@ fn main() -> anyhow::Result<()> {
     }
     let session = log_opt
         .as_ref()
-        .map(SessionLog::file)
+        .map(|path| SessionLog::file(path).with_root(&root))
         .unwrap_or_else(SessionLog::none);
     let acp_state = acp_boot
         .as_ref()
@@ -4226,8 +4331,9 @@ fn acp_default_log_path(sid: &str, default_log: Option<&str>) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        load_cli_config_from, local_addr_from_url, parse_thinking_budget,
-        resolve_provider_settings_with_probe, CliConfig, DEFAULT_THINKING_BUDGET,
+        args, help_text, load_cli_config_from, local_addr_from_url, parse_thinking_budget,
+        resolve_provider_settings_with_probe, CliConfig, DEFAULT_THINKING_BUDGET, FULL_HELP,
+        SHORT_HELP,
     };
 
     #[test]
@@ -4387,5 +4493,26 @@ mod tests {
             parse_thinking_budget(Some("lots")),
             Some(DEFAULT_THINKING_BUDGET)
         );
+    }
+
+    #[test]
+    fn help_covers_every_command_and_leaves_tasks_alone() {
+        let ask = |s: &str| help_text(&s.split(' ').map(String::from).collect::<Vec<_>>());
+        for command in args::SUBCOMMANDS {
+            let help = ask(&format!("help {command}")).unwrap_or_default();
+            assert!(
+                help.contains(&format!("  keel {command}")),
+                "{command}: {help}"
+            );
+        }
+        assert_eq!(ask("help"), Some(SHORT_HELP.into()));
+        assert_eq!(ask("help --all"), Some(FULL_HELP.into()));
+        let patch = ask("patch").unwrap();
+        assert!(
+            patch.contains("--dry-run") && !patch.contains("keel edit"),
+            "{patch}"
+        );
+        assert_eq!(ask("help me fix this"), None);
+        assert_eq!(ask("help me"), None);
     }
 }
