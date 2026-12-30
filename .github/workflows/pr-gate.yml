@@ -2,7 +2,7 @@ name: PR gate
 
 on:
   pull_request:
-    types: [opened, edited, synchronize, reopened, labeled, unlabeled]
+    types: [opened, edited, synchronize, reopened]
 
 permissions:
   contents: read
@@ -14,7 +14,7 @@ concurrency:
 
 jobs:
   gate:
-    name: PR gate (proof, size, new features, frozen modules)
+    name: PR gate (proof)
     if: github.event.pull_request.user.login != 'dependabot[bot]'
     runs-on: ubuntu-latest
     steps:
@@ -29,8 +29,4 @@ jobs:
           BASE: ${{ github.event.pull_request.base.ref }}
         run: |
           gh api "repos/$GITHUB_REPOSITORY/pulls/$PR" --jq '.body // ""' > /tmp/body.md
-          labels=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR" --jq '[.labels[].name] | join(",")')
-          open=$(gh api "repos/$GITHUB_REPOSITORY/pulls?state=open&per_page=100" \
-            --jq '[.[] | select(.user.login != "dependabot[bot]")] | length')
-          python3 scripts/pr_gate.py --base "origin/$BASE" --body-file /tmp/body.md \
-            --labels "$labels" --open-prs "$open"
+          python3 scripts/pr_gate.py --base "origin/$BASE" --body-file /tmp/body.md

@@ -12,27 +12,30 @@ so this file is short on purpose.
 2. Run `scripts/check.sh`. It must pass.
 3. Prove the change with a **real run** of the `keel` binary (not only unit
    tests). Paste the command and its output into the PR's `## Proof` section.
-   A test that only checks a constant or a list is not proof.
-4. Keep it small: at most 600 changed lines (Cargo.lock excluded).
-5. No new modules (`crates/*/src/*.rs`), no new `pub mod`, no new CLI
-   subcommands.
+   A test that only checks a constant or a list is not proof. If nothing under
+   `crates/` changed, any real run that shows the change works will do.
 
-CI (`pr-gate` job) checks 3, 4 and 5 and blocks the PR. Only Oliver may add
-these override labels: `large-pr`, `new-feature-approved`, `frozen-ok`.
-**Never add them yourself.**
+CI (`pr-gate` job) checks 3.
 
-## Frozen modules
+## Old experiments
 
-Do not extend these. Bug fixes need the `frozen-ok` label from Oliver:
+Leave these alone unless Oliver asked for the work or you are fixing a bug:
 `epistemic.rs`, `swarm.rs`, `tree.rs`, `speculate.rs`, `cascade.rs`,
 `recorder.rs`, `daemon.rs`.
 
-## PR flow
+## House rules for pull requests
 
-- Branch from current `origin/main`. Never stack PRs on other open PRs.
-- At most 3 open PRs at a time (CI checks this too).
-- Open PRs ready for review, not draft. Say "ready to merge" only when every
-  check on the latest commit is green. Red CI is yours to fix.
+- If Oliver asked for the work, that is the approval. No labels or sign-off, and
+  no size limit: judge a PR by its code, not its length.
+- One topic per PR, on a branch off current `main`, never stacked. Open it ready
+  for review, not draft.
+- Put real-run output under `## Proof`. A test of a constant is not proof. Say
+  plainly what was not tested.
+- Then merge it yourself once every check on the latest commit has run and passed;
+  don't leave it waiting for Oliver. Fix failing checks.
+- If something can't be proved, leave the PR open and say what is missing.
+- Still ask first: deleting data, changing access or keys, restarting services in
+  use, or publishing anything outside GitHub PR work. Never print secrets.
 
 ## Where things are
 
