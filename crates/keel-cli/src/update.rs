@@ -14,10 +14,10 @@ const RELEASES: &str = match option_env!("KEEL_BUILD_RELEASES_URL") {
     Some(url) => url,
     None => "https://github.com/olivermikkola/keel-code/releases",
 };
-/// The key Keel Desktop's releases are signed with too.
+/// Its private half signs the releases. Desktop's releases have a key of their own.
 const PUBKEY: &str = match option_env!("KEEL_BUILD_UPDATE_PUBKEY") {
     Some(key) => key,
-    None => "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEY2QkY0OEI4MzBGRTlCRDcKUldUWG0vNHd1RWkvOWtSWFlUemVvb0xOV3J0R3MrRG5ZZjl3c2M2MlNibW1hVjhaNi9JQ3NxTzYK",
+    None => "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDEwMEI1QTAwNTcxMDFFQzQKUldURUhoQlhBRm9MRURPUUFGeFJUeitCalAvd0IrVUcrOWJnZmN6amt4c3dsMkVtMVl0UkVwaXEK",
 };
 const CURRENT: &str = env!("CARGO_PKG_VERSION");
 const MAX_BYTES: u64 = 200 * 1024 * 1024;
@@ -275,6 +275,16 @@ mod tests {
         let renamed = ok("keel-10.0.0-linux-x86_64", b"new keel\n").unwrap_err();
         assert!(renamed.to_string().contains("different file"));
         assert!(verify(PUBKEY, TEST_SIG, "keel-9.9.9-linux-x86_64", b"new keel\n").is_err());
+    }
+
+    // Made with the release key itself, so a wrong PUBKEY fails here.
+    const RELEASE_SIG: &str = "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVURUhoQlhBRm9MRU9vM1ZSZElSMTJHbE9PSkNod1Nrd3NNTmxha3liZHhJUlVPTlIvZThEQVF3MmVzOFlsZkVDU2xPZ1hJVk1NdmRUTEowVGRMcDJSaEhENXZxZCtPRFFjPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4NTkwNjAzCWZpbGU6a2VlbC1zaWduaW5nLXRlc3QudHh0Cjg5Zk1JYnhSS0kyT2JMeDNSS3picFpaUDhrdS9vSlVNV1RuVHlGbE9xR2FFZ1B2aHNiT3d5dXNlUU1uNzE0WjRVdU8xeWhZZU1NK2t4NTQrNUh3OENnPT0K";
+
+    #[test]
+    fn the_built_in_key_accepts_the_release_key() {
+        let name = "keel-signing-test.txt";
+        verify(PUBKEY, RELEASE_SIG, name, b"keel-code signing test\n").unwrap();
+        assert!(verify(PUBKEY, RELEASE_SIG, name, b"keel-code signing tesT\n").is_err());
     }
 
     #[test]
